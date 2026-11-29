@@ -156,6 +156,12 @@ impl App {
                 ),
             );
             ui.add_space(6.0);
+            if link.is_empty() && (st.installed || st.quiet_prepared) {
+                if w::primary(ui, &p, "Создать ссылку").clicked() {
+                    self.create_tg_link();
+                }
+                ui.add_space(4.0);
+            }
             let link_text = if !st.installed {
                 "TG WS Proxy не установлен".to_string()
             } else if link.is_empty() {
@@ -175,7 +181,13 @@ impl App {
                             LogLevel::Warn,
                         );
                     } else {
-                        tgproxy::open_in_telegram(&link);
+                        if !tgproxy::open_in_telegram(&link) {
+                            self.notify(
+                                "Не удалось открыть Telegram. Проверьте, что он установлен, \
+                                 или скопируйте ссылку.",
+                                LogLevel::Warn,
+                            );
+                        }
                     }
                 }
                 if w::secondary(ui, &p, "Скопировать ссылку").clicked() {
@@ -307,6 +319,31 @@ impl App {
                 message,
                 if ok { LogLevel::Ok } else { LogLevel::Error },
             ));
+        });
+    }
+
+    /// Создать/пересоздать секрет и ссылку Telegram.
+    fn create_tg_link(&mut self) {
+        let ini = self.ini.clone();
+        self.notify("Создаю секрет и ссылку Telegram…", LogLevel::Info);
+        self.spawn_bg(move |tx| {
+            let (message, ok) = tgproxy::create_link(&ini);
+            let _ = tx.send(Msg::Notify(
+                message,
+                if ok { LogLevel::Ok } else { LogLevel::Error },
+            ));
+            let st = tgproxy::get_state(&ini);
+            if ok {
+                let link = st.link();
+                if !link.is_empty() && !tgproxy::open_in_telegram(&link) {
+                    let _ = tx.send(Msg::Notify(
+                        "Не удалось открыть Telegram. Ссылка создана — скопируйте её вручную."
+                            .to_string(),
+                        LogLevel::Warn,
+                    ));
+                }
+            }
+            let _ = tx.send(Msg::TgState(st));
         });
     }
 

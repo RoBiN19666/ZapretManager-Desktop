@@ -5,13 +5,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+
 use crate::util::{sha256_file, version_cmp};
 
 use super::http;
 use super::install::{Core, ZapretInstall};
 use super::log;
-use super::ops::{self, ZapretOps};
+use super::ops::{self, RuntimeState, ZapretOps};
 use super::process;
+use super::secure;
+use super::sys::{error_text, wide};
 use super::textfile;
 use super::winverify::{self, SignatureState};
 
@@ -19,6 +26,14 @@ pub const ZAPRET_REPO: &str = "Flowseal/zapret-discord-youtube";
 pub const SELF_REPO: &str = "RoBiN19666/ZapretManager-Desktop";
 pub const VERSION_URL: &str =
     "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/.service/version.txt";
+
+/// SHA-256 сертификата, которым должны быть подписаны самообновления.
+///
+/// Задаётся при сборке: `ZAPRET_SIGNER_SHA256=<64 hex>`. Пока не задан,
+/// поведение прежнее (любая доверенная цепочка), но в журнал пишется
+/// предупреждение. После первого подписанного релиза пиннинг нужно включить
+/// и сделать подпись обязательной.
+pub const PINNED_SIGNER_SHA256: Option<&str> = option_env!("ZAPRET_SIGNER_SHA256");
 
 #[derive(Debug, Clone, Default)]
 pub struct Asset {
@@ -536,6 +551,24 @@ fn digest_sha256(digest: &str) -> Option<String> {
     }
 }
 
+/// Закреплённый сертификат издателя, если он задан при сборке.
+fn pinned_signer() -> Result<Option<&'static str>, String> {
+    let Some(raw) = PINNED_SIGNER_SHA256 else {
+        return Ok(None);
+    };
+    let pin = raw.trim();
+    if pin.is_empty() {
+        return Ok(None);
+    }
+    if pin.len() != 64 || !pin.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(
+            "ZAPRET_SIGNER_SHA256 должен содержать ровно 64 hex-символа — обновление отменено."
+                .to_string(),
+        );
+    }
+    Ok(Some(pin))
+}
+
 /// Проверить Authenticode-подпись `winws.exe` из распакованного архива.
 ///
 /// Подпись zapret обычно отсутствует — это нормально. Недействительная подпись
@@ -586,6 +619,309 @@ fn copy_tree(src: &Path, dst: &Path, filter: &dyn Fn(&Path) -> bool) -> Result<u
         }
     }
     Ok(copied)
+}
+
+/// Атомарно заменить один файл: сначала копия во временный файл в том же
+/// каталоге, затем `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)`.
+///
+/// Так при сбое на диске не остаётся недописанного `winws.exe` или DLL:
+/// целевой файл либо старый, либо новый целиком.
+fn move_file_replace(from: &Path, to: &Path) -> Result<(), String> {
+    let ok = unsafe {
+        MoveFileExW(
+            wide(&from.to_string_lossy()).as_ptr(),
+            wide(&to.to_string_lossy()).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "не удалось заменить {}: {}",
+            to.to_string_lossy(),
+            error_text(unsafe { GetLastError() })
+        ));
+    }
+    Ok(())
+}
+
+fn copy_tree_atomic(
+    src: &Path,
+    dst: &Path,
+    filter: &dyn Fn(&Path) -> bool,
+) -> Result<usize, String> {
+    let mut copied = 0usize;
+    let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let target = dst.join(&name);
+        if path.is_dir() {
+            if filter(&path) {
+                continue;
+            }
+            copied += copy_tree_atomic(&path, &target, filter)?;
+        } else {
+            if filter(&path) {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let tmp = target.with_file_name(format!(
+                ".{}.{}.tmp",
+                name.to_string_lossy(),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::copy(&path, &tmp)
+                .map_err(|e| format!("не удалось скопировать {}: {}", path.to_string_lossy(), e))?;
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+                let _ = file.sync_all();
+            }
+            if let Err(e) = move_file_replace(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Атомарно переместить каталог в пределах тома.
+fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() {
+        return Err(format!("{} уже существует", to.to_string_lossy()));
+    }
+    let ok = unsafe {
+        MoveFileExW(
+            wide(&from.to_string_lossy()).as_ptr(),
+            wide(&to.to_string_lossy()).as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "не удалось переместить {}: {}",
+            from.to_string_lossy(),
+            error_text(unsafe { GetLastError() })
+        ));
+    }
+    Ok(())
+}
+
+/// Собрать новую версию в отдельном каталоге рядом с текущей.
+///
+/// Копируем рабочий каталог (кроме журнала) и накладываем на него payload
+/// релиза. Пользовательские списки, `manager.ini` и прочее остаются на месте
+/// благодаря `should_preserve`. Рабочая установка до переключения не
+/// меняется.
+fn stage_tree(
+    root: &Path,
+    payload: &Path,
+    options: &UpdateOptions,
+    exe_name: &str,
+    tag: &str,
+) -> Result<PathBuf, String> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| "Нельзя обновлять корень диска.".to_string())?;
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| "Нельзя обновлять корень диска.".to_string())?;
+    let staged = parent.join(format!(
+        ".{}.update-{}-{}",
+        name,
+        safe_file_tag(tag),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staged);
+    let base_filter = |p: &Path| relative(root, p) == "manager.log";
+    if let Err(e) = copy_tree(root, &staged, &base_filter) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("Не удалось подготовить новую версию: {}", e));
+    }
+    let payload_owned = payload.to_path_buf();
+    let preserve = |p: &Path| should_preserve(&relative(&payload_owned, p), options, exe_name);
+    if let Err(e) = copy_tree(payload, &staged, &preserve) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("Не удалось разложить файлы обновления: {}", e));
+    }
+    if !ZapretInstall::looks_valid(&staged) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err("После подготовки обновления в папке нет service.bat и bin\\winws.exe."
+            .to_string());
+    }
+    Ok(staged)
+}
+
+/// Переключить установку на подготовленный каталог.
+///
+/// Сначала пробуем атомарное переименование каталогов (старый → резервная
+/// копия, новый → рабочее имя). Если каталог занят (например, в нём лежит
+/// запущенный менеджер или журнал), откатываемся на пофайловую атомарную
+/// замену с полной резервной копией.
+/// Вернуть ускорение после неудачного обновления, если оно было остановлено.
+fn restart_after_failed_update(
+    ops: &ZapretOps,
+    before: &RuntimeState,
+    service_installed: bool,
+    service_strategy: &str,
+) {
+    if service_installed {
+        let target = ops
+            .install
+            .find_strategy(service_strategy)
+            .or_else(|| ops.install.default_strategy());
+        if let Some(strategy) = target {
+            if let Err(e) = ops.install_service(strategy) {
+                log::warn(format!(
+                    "Не удалось вернуть службу после отмены обновления: {}",
+                    e
+                ));
+            }
+        }
+    } else if before.winws_running {
+        let target = ops
+            .install
+            .find_strategy(&before.matched_strategy)
+            .or_else(|| ops.install.default_strategy());
+        if let Some(strategy) = target {
+            let result = ops.start(strategy);
+            if !result.ok {
+                log::warn(format!(
+                    "Не удалось вернуть ускорение после отмены обновления: {}",
+                    result.message
+                ));
+            }
+        }
+    }
+}
+
+fn apply_staged(
+    root: &Path,
+    staged: &Path,
+    tag: &str,
+    keep_backup: bool,
+) -> Result<PathBuf, String> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| "Нельзя обновлять корень диска.".to_string())?;
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| "Нельзя обновлять корень диска.".to_string())?;
+    let mut backup = parent.join(format!(
+        "{}_backup_{}_{}_{}",
+        name,
+        safe_file_tag(tag),
+        timestamp(),
+        std::process::id()
+    ));
+    let mut suffix = 1u32;
+    while backup.exists() {
+        backup = parent.join(format!(
+            "{}_backup_{}_{}_{}_{}",
+            name,
+            safe_file_tag(tag),
+            timestamp(),
+            std::process::id(),
+            suffix
+        ));
+        suffix += 1;
+        if suffix > 100 {
+            let _ = std::fs::remove_dir_all(staged);
+            return Err("Не удалось подобрать имя для резервной копии.".to_string());
+        }
+    }
+
+    // Если старый каталог защищён, а новый унаследовал более слабый ACL
+    // родителя (например, ProgramData), обновление отменяем. Пофайловая
+    // замена здесь не годится: источник (staged) тоже был бы доступен на
+    // запись обычному пользователю.
+    let root_safe = secure::check_zapret_root(root).is_ok();
+    let staged_safe = secure::check_zapret_root(staged).is_ok();
+    if root_safe && !staged_safe {
+        let _ = std::fs::remove_dir_all(staged);
+        return Err(
+            "Новая папка получила бы менее строгие права, обновление отменено. \
+             Перенесите zapret в C:\\Program Files (или другой каталог, доступный \
+             на запись только администраторам)."
+                .to_string(),
+        );
+    }
+
+    match move_dir(root, &backup) {
+        Ok(()) => match move_dir(staged, root) {
+            Ok(()) => {
+                log::info("Обновление установлено атомарной заменой каталога.");
+                if !keep_backup {
+                    let _ = std::fs::remove_dir_all(&backup);
+                }
+                Ok(backup)
+            }
+            Err(e) => {
+                let restored = move_dir(&backup, root).is_ok();
+                let _ = std::fs::remove_dir_all(staged);
+                if !restored {
+                    let _ = copy_tree(&backup, root, &|_| false);
+                }
+                Err(format!(
+                    "Не удалось переключить каталог: {}. Резервная копия: {}",
+                    e,
+                    backup.to_string_lossy()
+                ))
+            }
+        },
+        Err(rename_error) => {
+            log::warn(format!(
+                "Атомарное переименование каталога недоступно ({}), использую пофайловую замену.",
+                rename_error
+            ));
+            apply_per_file(root, staged, &backup, keep_backup)
+        }
+    }
+}
+
+fn apply_per_file(
+    root: &Path,
+    staged: &Path,
+    backup: &Path,
+    keep_backup: bool,
+) -> Result<PathBuf, String> {
+    let backup_filter = |p: &Path| relative(root, p) == "manager.log";
+    if let Err(e) = copy_tree(root, backup, &backup_filter) {
+        let _ = std::fs::remove_dir_all(staged);
+        return Err(format!("Не удалось создать резервную копию: {}", e));
+    }
+    match copy_tree_atomic(staged, root, &|_| false) {
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(staged);
+            if !keep_backup {
+                let _ = std::fs::remove_dir_all(backup);
+            }
+            Ok(backup.to_path_buf())
+        }
+        Err(e) => {
+            let restore = copy_tree_atomic(backup, root, &|_| false);
+            let _ = std::fs::remove_dir_all(staged);
+            if let Err(restore_error) = restore {
+                return Err(format!(
+                    "Обновление не удалось ({}), и откат не удался ({}). Резервная копия: {}",
+                    e,
+                    restore_error,
+                    backup.to_string_lossy()
+                ));
+            }
+            Err(format!(
+                "Обновление не удалось ({}). Выполнен откат из резервной копии {}.",
+                e,
+                backup.to_string_lossy()
+            ))
+        }
+    }
 }
 
 /// Пределы распаковки: защита от zip-bomb и переполнения диска.
@@ -767,9 +1103,7 @@ pub fn update_now(
         .ok_or_else(|| "В релизе нет zip-архива.".to_string())?;
     http::trusted_github_url(&url)?;
 
-    let work = super::paths::temp_dir().join(format!("update-{}", safe_file_tag(&release.tag)));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let work = secure::staging_run_dir(&format!("zapret-update-{}", safe_file_tag(&release.tag)))?;
     let zip_path = work.join("update.zip");
     progress(2, &format!("Скачивание архива {}…", release.tag));
     http::download(&url, &zip_path, 120_000, |read, total| {
@@ -782,27 +1116,30 @@ pub fn update_now(
         progress(mapped, &format!("Скачивание архива: {}%", percent));
     })?;
 
-    // Сверяем `digest` из GitHub API, если сервер его отдал, и всегда пишем
-    // SHA-256 в журнал: без этого нечем проверить архив постфактум.
+    // `digest` из GitHub API обязателен: без него архив нечем проверить, и
+    // обновление не ставим. Раньше отсутствие digest молча отключало проверку.
     let archive_hash = sha256_file(&zip_path);
     log::info(format!(
         "Обновление zapret {}: SHA-256 архива {}",
         release.tag, archive_hash
     ));
-    if let Some(expected) = release
+    let expected = release
         .assets
         .iter()
         .find(|a| a.name.to_lowercase().ends_with(".zip"))
         .and_then(|a| digest_sha256(&a.digest))
-    {
-        if !archive_hash.eq_ignore_ascii_case(&expected) {
-            return Err(
-                "Контрольная сумма архива не совпала с данными GitHub — обновление отменено."
-                    .to_string(),
-            );
-        }
-        log::ok("Архив zapret: SHA-256 совпал с digest GitHub.");
+        .ok_or_else(|| {
+            "GitHub не отдал SHA-256 архива (digest) — обновление отменено, \
+             текущая установка не тронута."
+                .to_string()
+        })?;
+    if !archive_hash.eq_ignore_ascii_case(&expected) {
+        return Err(
+            "Контрольная сумма архива не совпала с данными GitHub — обновление отменено."
+                .to_string(),
+        );
     }
+    log::ok("Архив zapret: SHA-256 совпал с digest GitHub.");
 
     progress(38, "Распаковка архива…");
     let extract = work.join("extract");
@@ -812,9 +1149,26 @@ pub fn update_now(
 
     let ops = ZapretOps::new(install.clone());
     let before = ops.get_state();
+    let root = Path::new(&install.root);
     let snap = super::service::query("zapret");
-    let service_installed = snap.installed;
+    // Служба считается «нашей», только если её ImagePath указывает на эту
+    // установку. Иначе обновление не должно её останавливать.
+    let service_same = ZapretInstall::service_root_from_registry()
+        .map(|r| r.eq_ignore_ascii_case(&install.root))
+        .unwrap_or(false);
+    let service_installed = snap.installed && service_same;
     let service_strategy = snap.strategy.clone();
+
+    if service_installed {
+        if let Err(reason) = secure::check_zapret_root(root) {
+            return Err(format!(
+                "Служба zapret установлена из незащищённой папки, поэтому обновление \
+                 отменено. Служба не тронута. Перенесите папку в C:\\Program Files \
+                 или ограничьте права. {}",
+                reason
+            ));
+        }
+    }
 
     progress(44, "Остановка ускорения…");
     if service_installed {
@@ -824,62 +1178,45 @@ pub fn update_now(
     ops.kill_winws();
     std::thread::sleep(Duration::from_millis(600));
 
-    let root = Path::new(&install.root);
     let exe_name = super::paths::exe_path()
         .file_name()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default();
 
-    let mut backup: Option<PathBuf> = None;
-    if options.create_backup {
-        progress(48, "Создание резервной копии…");
-        let parent = root.parent().unwrap_or(Path::new("."));
-        let name = root
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "zapret".to_string());
-        let backup_path = parent.join(format!(
-            "{}_backup_{}_{}",
-            name,
-            safe_file_tag(&release.tag),
-            timestamp()
-        ));
-        let filter = |p: &Path| {
-            let rel = relative(root, p);
-            rel == "manager.log" || rel.starts_with("data")
-        };
-        copy_tree(root, &backup_path, &filter)?;
-        backup = Some(backup_path);
-    }
-
-    progress(56, "Сохранение ваших правок в списках…");
+    progress(48, "Сохранение ваших правок в списках…");
+    // До сборки staged: если менеджер лежит внутри папки zapret, baseline
+    // попадёт в data и будет скопирован вместе с остальными файлами.
     for message in super::lists::capture_blocks_before_update(root, &super::paths::data_dir()) {
         log::info(message);
     }
 
-    progress(58, "Установка файлов…");
-    let mut failures: Vec<String> = Vec::new();
-    let mut file_count = 0usize;
-    let payload_owned = payload.clone();
-    let root_owned = root.to_path_buf();
-    let preserve = |p: &Path| should_preserve(&relative(&payload_owned, p), options, &exe_name);
-    let result = copy_tree(&payload, &root_owned, &preserve);
-    match &result {
-        Ok(count) => file_count = *count,
-        Err(e) => failures.push(e.clone()),
-    }
-    if !failures.is_empty() {
-        rollback(&root_owned, backup.as_deref(), &exe_name);
-        return Err(format!(
-            "Не удалось скопировать файлов: {}. Обновление остановлено, резервная копия: {}",
-            failures.len(),
-            backup
-                .as_deref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "не создавалась".to_string())
-        ));
-    }
-    progress(92, &format!("Установлено файлов: {}", file_count));
+    progress(52, "Подготовка новой версии…");
+    // Собираем новую версию рядом, ничего не меняя в рабочем каталоге.
+    let staged = match stage_tree(root, &payload, options, &exe_name, &release.tag) {
+        Ok(staged) => staged,
+        Err(e) => {
+            restart_after_failed_update(&ops, &before, service_installed, &service_strategy);
+            return Err(e);
+        }
+    };
+
+    progress(60, "Установка файлов…");
+    // Даже если пользователь выключил «Создать резервную копию», старая
+    // версия сначала сохраняется как резервная, а после успеха удаляется.
+    // Это делает неудачное обновление обратимым.
+    let backup_path = match apply_staged(root, &staged, &release.tag, options.create_backup) {
+        Ok(path) => path,
+        Err(e) => {
+            restart_after_failed_update(&ops, &before, service_installed, &service_strategy);
+            return Err(e);
+        }
+    };
+    let backup = if options.create_backup {
+        Some(backup_path)
+    } else {
+        None
+    };
+    progress(92, "Файлы установлены.");
 
     // Сохраняем пользовательские пометки в официальных списках.
     if options.update_official_lists {
@@ -909,7 +1246,9 @@ pub fn update_now(
                 .cloned()
                 .or_else(|| rescanned.default_strategy().cloned());
             if let Some(strategy) = target {
-                let _ = ops2.install_service(&strategy);
+                if let Err(e) = ops2.install_service(&strategy) {
+                    log::warn(format!("Не удалось переустановить службу после обновления: {}", e));
+                }
             }
         } else if before.winws_running {
             let target = rescanned
@@ -917,7 +1256,10 @@ pub fn update_now(
                 .cloned()
                 .or_else(|| rescanned.default_strategy().cloned());
             if let Some(strategy) = target {
-                let _ = ops2.start(&strategy);
+                let result = ops2.start(&strategy);
+                if !result.ok {
+                    log::warn(format!("Не удалось запустить ускорение после обновления: {}", result.message));
+                }
             }
         }
     }
@@ -940,20 +1282,6 @@ pub fn update_now(
     Ok(summary)
 }
 
-fn rollback(root: &Path, backup: Option<&Path>, exe_name: &str) {
-    let Some(backup) = backup else {
-        return;
-    };
-    let filter = |p: &Path| {
-        let rel = relative(backup, p);
-        rel == "manager.log" || rel.starts_with("data") || rel == exe_name
-    };
-    match copy_tree(backup, root, &filter) {
-        Ok(_) => log::warn("Выполнен откат из резервной копии"),
-        Err(e) => log::error(format!("Откат не удался: {}", e)),
-    }
-}
-
 /// Установка zapret с нуля в выбранную папку.
 pub fn install_fresh(
     release: &Release,
@@ -967,15 +1295,29 @@ pub fn install_fresh(
         .zip_url()
         .ok_or_else(|| "В релизе нет zip-архива.".to_string())?;
     http::trusted_github_url(&url)?;
-    let work = super::paths::temp_dir().join(format!("install-{}", safe_file_tag(&release.tag)));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let work = secure::staging_run_dir(&format!("zapret-install-{}", safe_file_tag(&release.tag)))?;
     let zip_path = work.join("update.zip");
     progress(5, &format!("Скачивание архива {}…", release.tag));
     http::download(&url, &zip_path, 300_000, |read, total| {
         let percent = if total > 0 { (read * 100 / total) as u32 } else { 20 };
         progress(20 + percent * 50 / 100, &format!("Скачивание архива: {}%", percent));
     })?;
+    let archive_hash = sha256_file(&zip_path);
+    let expected = release
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().ends_with(".zip"))
+        .and_then(|a| digest_sha256(&a.digest))
+        .ok_or_else(|| {
+            "GitHub не отдал SHA-256 архива (digest) — установка отменена.".to_string()
+        })?;
+    if !archive_hash.eq_ignore_ascii_case(&expected) {
+        return Err(
+            "Контрольная сумма архива не совпала с данными GitHub — установка отменена."
+                .to_string(),
+        );
+    }
+    log::ok("Архив zapret: SHA-256 совпал с digest GitHub.");
     progress(75, "Распаковка…");
     let extract = work.join("extract");
     extract_zip(&zip_path, &extract)?;
@@ -986,12 +1328,58 @@ pub fn install_fresh(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("zapret-discord-youtube-{}", release.tag));
     let target = parent_dir.join(&folder);
+    let mut backup: Option<PathBuf> = None;
     if target.exists() {
-        return Err(format!("Папка уже существует: {}", target.to_string_lossy()));
+        let existing = ZapretInstall::new(&target.to_string_lossy());
+        if existing.is_valid() {
+            // Повторный запуск мастера: папка уже установлена. Не считаем это
+            // ошибкой — используем готовую копию, чтобы пресет мог продолжить.
+            let _ = std::fs::remove_dir_all(&work);
+            progress(100, "Использую уже установленную копию");
+            return Ok(existing);
+        }
+        // Неполная/битая папка от прерванной установки: убираем её в сторону,
+        // чтобы не оставить смесь старых и новых файлов.
+        let broken = parent_dir.join(format!(
+            ".{}.broken-{}",
+            folder,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&broken);
+        std::fs::rename(&target, &broken).map_err(|e| {
+            format!(
+                "Не удалось освободить неполную папку {}: {}",
+                target.to_string_lossy(),
+                e
+            )
+        })?;
+        backup = Some(broken);
     }
     progress(85, &format!("Копирование в {}…", target.to_string_lossy()));
-    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    copy_tree(&payload, &target, &|_| false)?;
+    // Сначала собираем во временном каталоге рядом: недокачанный или
+    // нераспакованный архив не должен оставить полуустановленную папку.
+    let temp_target = parent_dir.join(format!(".{}.installing-{}", folder, std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_target);
+    let staged = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&temp_target).map_err(|e| e.to_string())?;
+        copy_tree(&payload, &temp_target, &|_| false)?;
+        if !ZapretInstall::looks_valid(&temp_target) {
+            return Err("После копирования в папке нет service.bat и bin\\winws.exe.".to_string());
+        }
+        move_dir(&temp_target, &target)
+            .map_err(|e| format!("Не удалось переименовать {}: {}", target.to_string_lossy(), e))?;
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_dir_all(&temp_target);
+        if let Some(broken) = backup {
+            let _ = std::fs::rename(&broken, &target);
+        }
+        return Err(e);
+    }
+    if let Some(broken) = backup {
+        let _ = std::fs::remove_dir_all(&broken);
+    }
     let _ = std::fs::remove_dir_all(&work);
     progress(100, "Готово");
     let mut install = ZapretInstall::new(&target.to_string_lossy());
@@ -1082,7 +1470,7 @@ pub fn self_check(force: bool) -> SelfUpdateInfo {
 }
 
 fn update_temp_dir() -> PathBuf {
-    std::env::temp_dir().join("ZapretManagerUpdate")
+    secure::staging_root().unwrap_or_else(|_| std::env::temp_dir().join("ZapretManagerUpdate"))
 }
 
 /// Скачать новую версию и запустить замену файла.
@@ -1093,8 +1481,10 @@ pub fn self_apply(info: &SelfUpdateInfo) -> Result<String, String> {
     if !info.available {
         return Err(format!("Установлена последняя версия {}.", info.local));
     }
-    let dir = update_temp_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Каталог должен быть защищён от записи обычным пользователем: иначе
+    // подмена файла между проверкой подписи и копированием даёт выполнение
+    // произвольного кода с правами администратора.
+    let dir = secure::staging_run_dir("self-update")?;
     let target = dir.join(format!("ZapretManager-{}.exe", safe_file_tag(&info.remote)));
     let mut candidate = info.asset_url.clone();
     let mut last_error = String::new();
@@ -1112,12 +1502,12 @@ pub fn self_apply(info: &SelfUpdateInfo) -> Result<String, String> {
         ),
     ] {
         match download_verify(&url, &target, &info.checksums_url) {
-            Ok(()) => {
+            Ok(expected) => {
                 if let Err(e) = check_asset_size(&target, info.asset_size) {
                     let _ = std::fs::remove_file(&target);
                     return Err(e);
                 }
-                return install_self_exe(&target, &info.remote);
+                return install_self_exe(&target, &info.remote, &expected);
             }
             Err(e) => last_error = e,
         }
@@ -1144,7 +1534,14 @@ fn check_asset_size(path: &Path, expected: u64) -> Result<(), String> {
 ///
 /// Windows разрешает переименовать работающий exe, поэтому не нужно ждать
 /// завершения старого процесса. Это надёжнее helper-режима `--apply-update`.
-fn install_self_exe(downloaded: &Path, version: &str) -> Result<String, String> {
+fn install_self_exe(downloaded: &Path, version: &str, expected_sha256: &str) -> Result<String, String> {
+    let before = sha256_file(downloaded);
+    if !before.eq_ignore_ascii_case(expected_sha256) {
+        return Err(
+            "скачанный файл изменился после проверки контрольной суммы — обновление отменено"
+                .to_string(),
+        );
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let backup = exe.with_file_name(format!(
         "ZapretManager-{}.old.exe",
@@ -1156,6 +1553,17 @@ fn install_self_exe(downloaded: &Path, version: &str) -> Result<String, String> 
             if let Err(e) = std::fs::copy(downloaded, &exe) {
                 let _ = std::fs::rename(&backup, &exe);
                 return Err(format!("Не удалось заменить файл программы: {}", e));
+            }
+            // Повторная проверка уже на месте: между копированием и запуском
+            // файл мог быть подменён, если каталог доступен на запись.
+            let after = sha256_file(&exe);
+            if !after.eq_ignore_ascii_case(expected_sha256) {
+                let _ = std::fs::remove_file(&exe);
+                let _ = std::fs::rename(&backup, &exe);
+                return Err(
+                    "файл программы изменился после копирования — обновление отменено"
+                        .to_string(),
+                );
             }
             super::sys::release_single_instance();
             match std::process::Command::new(&exe).spawn() {
@@ -1175,12 +1583,12 @@ fn install_self_exe(downloaded: &Path, version: &str) -> Result<String, String> 
                 "Не удалось переименовать текущий exe ({}). Использую helper.",
                 e
             ));
-            spawn_apply_helper(downloaded, version)
+            spawn_apply_helper(downloaded, version, expected_sha256)
         }
     }
 }
 
-fn spawn_apply_helper(target: &Path, version: &str) -> Result<String, String> {
+fn spawn_apply_helper(target: &Path, version: &str, expected_sha256: &str) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     use std::os::windows::process::CommandExt;
@@ -1188,6 +1596,7 @@ fn spawn_apply_helper(target: &Path, version: &str) -> Result<String, String> {
         .arg("--apply-update")
         .env("ZAPRET_UPDATE_TARGET", &exe)
         .env("ZAPRET_UPDATE_PID", std::process::id().to_string())
+        .env("ZAPRET_UPDATE_SHA256", expected_sha256)
         .current_dir(dir)
         .creation_flags(process::CREATE_NO_WINDOW)
         .spawn();
@@ -1200,7 +1609,7 @@ fn spawn_apply_helper(target: &Path, version: &str) -> Result<String, String> {
     }
 }
 
-fn download_verify(url: &str, target: &Path, checksums_url: &str) -> Result<(), String> {
+fn download_verify(url: &str, target: &Path, checksums_url: &str) -> Result<String, String> {
     let token = github_token();
     let auth = token.as_ref().map(|t| format!("Bearer {}", t));
     let mut headers: Vec<(&str, &str)> = Vec::new();
@@ -1246,7 +1655,7 @@ fn download_verify(url: &str, target: &Path, checksums_url: &str) -> Result<(), 
     }
     log::info("Самообновление: контрольная сумма совпала.");
     check_signature(target)?;
-    Ok(())
+    Ok(expected)
 }
 
 /// Проверить Authenticode-подпись скачанного обновления.
@@ -1255,6 +1664,19 @@ fn download_verify(url: &str, target: &Path, checksums_url: &str) -> Result<(), 
 /// допускаем только пока и текущая установленная версия не подписана:
 /// иначе подмена подписанного канала на неподписанный проходила бы молча.
 fn check_signature(target: &Path) -> Result<(), String> {
+    if let Some(pin) = pinned_signer()? {
+        return match winverify::check_pinned(target, pin) {
+            Ok(()) => {
+                log::ok("Самообновление: подпись и сертификат издателя совпали.");
+                Ok(())
+            }
+            Err(e) => Err(format!("{} — обновление отменено", e)),
+        };
+    }
+    log::warn(
+        "Самообновление: ZAPRET_SIGNER_SHA256 не задан — проверяется только \
+         доверенность цепочки, издатель не закреплён.",
+    );
     match winverify::check(target) {
         SignatureState::Valid => {
             log::ok("Самообновление: подпись скачанного файла действительна.");
@@ -1337,12 +1759,13 @@ pub fn apply_update_mode() {
     let dir = update_temp_dir();
     let result_file = dir.join("apply-result.txt");
     let target = std::env::var("ZAPRET_UPDATE_TARGET").unwrap_or_default();
+    let expected = std::env::var("ZAPRET_UPDATE_SHA256").unwrap_or_default();
     let old_pid: u32 = std::env::var("ZAPRET_UPDATE_PID")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if target.is_empty() {
-        let _ = std::fs::write(&result_file, "no target");
+    if target.is_empty() || expected.len() != 64 {
+        let _ = std::fs::write(&result_file, "no target or hash");
         return;
     }
     let target_path = PathBuf::from(&target);
@@ -1370,21 +1793,39 @@ pub fn apply_update_mode() {
             return;
         }
     };
+    if !sha256_file(&me).eq_ignore_ascii_case(&expected) {
+        let _ = std::fs::write(&result_file, "self hash mismatch");
+        return;
+    }
+    // Копируем во временный файл рядом и переименовываем атомарно: если
+    // запись оборвётся, старый exe останется целым.
+    let temp = target_path.with_file_name(format!(
+        ".{}.{}.tmp",
+        target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ZapretManager.exe".to_string()),
+        std::process::id()
+    ));
     let mut copied = false;
     for _ in 0..30 {
-        match std::fs::copy(&me, &target_path) {
-            Ok(_) => {
-                copied = true;
-                break;
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        let _ = std::fs::remove_file(&temp);
+        if std::fs::copy(&me, &temp).is_ok()
+            && sha256_file(&temp).eq_ignore_ascii_case(&expected)
+            && move_file_replace(&temp, &target_path).is_ok()
+        {
+            copied = true;
+            break;
         }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    if copied {
+    let _ = std::fs::remove_file(&temp);
+    if copied && sha256_file(&target_path).eq_ignore_ascii_case(&expected) {
         let now = super::sys::local_now();
         let _ = std::fs::write(&result_file, format!("ok {}", now));
     } else {
         let _ = std::fs::write(&result_file, "copy failed");
+        return;
     }
     let _ = process::spawn_hidden(
         &target_path.to_string_lossy(),
@@ -1436,6 +1877,114 @@ mod tests {
         assert!(stable_v1.is_supported());
         assert!(stable_v1.unsupported_reason().is_none());
         assert!(stable_v1.zip_url().is_some());
+    }
+
+    #[test]
+    fn staged_update_swaps_tree_and_keeps_user_lists() {
+        let base = std::env::temp_dir().join(format!(
+            "zm-update-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("zapret");
+        let payload = base.join("payload");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("lists")).unwrap();
+        std::fs::write(root.join("service.bat"), "set LOCAL_VERSION=1.0.0\r\n").unwrap();
+        std::fs::write(root.join("bin").join("winws.exe"), b"OLD").unwrap();
+        std::fs::write(
+            root.join("lists").join("list-general-user.txt"),
+            "user.example\r\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(payload.join("bin")).unwrap();
+        std::fs::write(
+            payload.join("service.bat"),
+            "set LOCAL_VERSION=1.1.0\r\n",
+        )
+        .unwrap();
+        std::fs::write(payload.join("bin").join("winws.exe"), b"NEW").unwrap();
+
+        let options = UpdateOptions::default();
+        let staged = stage_tree(&root, &payload, &options, "zapretmanager.exe", "1.1.0")
+            .expect("stage_tree");
+        assert_eq!(
+            std::fs::read(staged.join("bin").join("winws.exe")).unwrap(),
+            b"NEW"
+        );
+        assert_eq!(
+            std::fs::read_to_string(staged.join("lists").join("list-general-user.txt")).unwrap(),
+            "user.example\r\n"
+        );
+
+        let backup = apply_staged(&root, &staged, "1.1.0", true).expect("apply_staged");
+        assert_eq!(
+            std::fs::read(root.join("bin").join("winws.exe")).unwrap(),
+            b"NEW"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("lists").join("list-general-user.txt")).unwrap(),
+            "user.example\r\n"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("bin").join("winws.exe")).unwrap(),
+            b"OLD"
+        );
+        let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_file_update_replaces_files_and_keeps_backup() {
+        let base = std::env::temp_dir().join(format!(
+            "zm-update-file-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("zapret");
+        let payload = base.join("payload");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("lists")).unwrap();
+        std::fs::write(root.join("service.bat"), "set LOCAL_VERSION=1.0.0\r\n").unwrap();
+        std::fs::write(root.join("bin").join("winws.exe"), b"OLD").unwrap();
+        std::fs::write(
+            root.join("lists").join("list-general-user.txt"),
+            "user.example\r\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(payload.join("bin")).unwrap();
+        std::fs::write(payload.join("service.bat"), "set LOCAL_VERSION=1.1.0\r\n").unwrap();
+        std::fs::write(payload.join("bin").join("winws.exe"), b"NEW").unwrap();
+
+        let options = UpdateOptions::default();
+        let staged =
+            stage_tree(&root, &payload, &options, "zapretmanager.exe", "1.1.0").unwrap();
+        let backup = base.join("zapret_backup_file_test");
+        let _ = std::fs::remove_dir_all(&backup);
+
+        apply_per_file(&root, &staged, &backup, true).expect("apply_per_file");
+        assert_eq!(
+            std::fs::read(root.join("bin").join("winws.exe")).unwrap(),
+            b"NEW"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("lists").join("list-general-user.txt")).unwrap(),
+            "user.example\r\n"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("bin").join("winws.exe")).unwrap(),
+            b"OLD"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Установка zapret 2.x отклоняется до скачивания — даже если релиз

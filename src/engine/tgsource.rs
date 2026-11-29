@@ -20,16 +20,53 @@ pub const REPO: &str = "Flowseal/tg-ws-proxy";
 pub const PYTHON_VERSION: &str = "3.13.5";
 const REQUIRED_PACKAGES: &[&str] = &["httpx[http2]==0.28.1", "certifi", "cryptography"];
 
-fn parent_dir() -> PathBuf {
+fn new_parent_dir() -> PathBuf {
     tgproxy::default_dir()
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Корень тихого режима: ...\ZapretManager\components\tgwsproxy-src.
+fn new_root_dir() -> PathBuf {
+    new_parent_dir().join("tgwsproxy-src")
+}
+
+/// Старый пользовательский путь: исходники, подготовленные до переезда
+/// в `C:\Program Files\ZapretManager`.
+fn legacy_root_dir() -> PathBuf {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    Path::new(&local)
+        .join("ZapretManager")
+        .join("components")
+        .join("tgwsproxy-src")
+}
+
+fn root_ready(root: &Path) -> bool {
+    root.join("python").join("python.exe").is_file()
+        && root.join("src").join("proxy").join("tg_ws_proxy.py").is_file()
+        && root.join("prepared.txt").is_file()
+}
+
+/// Корень тихого режима. Новый путь — `...\ZapretManager\tgwsproxy-src`;
+/// если там ещё не подготовлено, но подготовлено по старому пути в профиле,
+/// используем старый, чтобы обновление не сломало уже работающий тихий режим.
 pub fn root_dir() -> PathBuf {
-    parent_dir().join("tgwsproxy-src")
+    let new = new_root_dir();
+    if root_ready(&new) {
+        return new;
+    }
+    let legacy = legacy_root_dir();
+    if legacy != new && root_ready(&legacy) {
+        return legacy;
+    }
+    new
+}
+
+fn parent_dir() -> PathBuf {
+    root_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn src_dir() -> PathBuf {

@@ -123,7 +123,7 @@ fn show_from_tray() {
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
     }
-    sys::activate_window("Zapret Manager");
+    sys::activate_window(&crate::full_title());
     send_event(TrayEvent::Show);
 }
 
@@ -512,18 +512,18 @@ fn show_menu(hwnd: HWND) {
             1 => {
                 // Показываем окно напрямую: если оно скрыто в трей, цикл egui
                 // может не получать кадры, и событие из канала не обработается.
-                sys::activate_window("Zapret Manager");
+                sys::activate_window(&crate::full_title());
                 send_event(TrayEvent::Show);
             }
             2 => toggle_zapret(state),
             3 => toggle_tg(state),
             4 => {
-                sys::activate_window("Zapret Manager");
+                sys::activate_window(&crate::full_title());
                 send_event(TrayEvent::CheckUpdates);
             }
             5 => {
                 EXIT_REQUESTED.store(true, Ordering::SeqCst);
-                sys::activate_window("Zapret Manager");
+                sys::activate_window(&crate::full_title());
                 send_event(TrayEvent::Exit);
             }
             _ => {}

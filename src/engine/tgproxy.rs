@@ -40,13 +40,22 @@ impl TgState {
         if self.secret.is_empty() {
             return String::new();
         }
-        // Секрет — base64 от ключа и может содержать `+`, `/`, `=`.
-        // Без кодирования Telegram откроет ссылку с обрезанным секретом.
+        // В тихом режиме Python генерирует 32 hex-символа, а Telegram ждёт
+        // MTProto-секрет с префиксом `dd` (как в логе tg_ws_proxy.py).
+        let secret = if self.secret.len() == 32
+            && self.secret.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            format!("dd{}", self.secret)
+        } else {
+            self.secret.clone()
+        };
+        // Секрет может содержать `+`, `/`, `=`; без кодирования Telegram
+        // откроет ссылку с обрезанным секретом.
         format!(
             "tg://proxy?server={}&port={}&secret={}",
             encode_component(&self.host),
             self.port,
-            encode_component(&self.secret)
+            encode_component(&secret)
         )
     }
 
@@ -77,6 +86,21 @@ fn encode_component(value: &str) -> String {
 }
 
 pub fn default_dir() -> PathBuf {
+    // Всё в одном каталоге: C:\Program Files\ZapretManager\TgWsProxy.
+    // Без прав администратора остаётся прежний пользовательский путь.
+    if sys::is_admin() {
+        let program_files =
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        return Path::new(&program_files)
+            .join("ZapretManager")
+            .join("TgWsProxy");
+    }
+    legacy_dir()
+}
+
+/// Прежний пользовательский путь; нужен для совместимости со старыми
+/// установками и тихим режимом.
+fn legacy_dir() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     Path::new(&local)
         .join("ZapretManager")
@@ -87,6 +111,100 @@ pub fn default_dir() -> PathBuf {
 pub fn proxy_config_path() -> PathBuf {
     let appdata = std::env::var("APPDATA").unwrap_or_default();
     Path::new(&appdata).join("TgWsProxy").join("config.json")
+}
+
+/// Конфиг менеджера рядом с TG WS Proxy — в общем каталоге ZapretManager.
+/// Официальный exe по-прежнему может пользоваться `%APPDATA%\TgWsProxy`.
+pub fn manager_config_path(ini: &Ini) -> PathBuf {
+    dir_or_default(ini).join("config.json")
+}
+
+fn valid_secret(secret: &str) -> bool {
+    secret.len() == 32 && secret.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn generate_secret() -> String {
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        windows_sys::Win32::Security::Cryptography::BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            0x0000_0002, // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        )
+    };
+    if status != 0 {
+        // Крайний случай: BCrypt недоступен. Секрет всё равно должен быть
+        // устойчивым и не повторяться между запусками.
+        log::warn("BCryptGenRandom недоступен — секрет TG WS Proxy собран из времени и PID.");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut seed = format!("{}-{}", now, std::process::id()).into_bytes();
+        seed.resize(16, 0);
+        bytes.copy_from_slice(&seed[..16]);
+    }
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Создать/сохранить секрет для тихого режима и вернуть его.
+///
+/// Python-исходники не пишут `config.json` сами (в отличие от exe), поэтому
+/// менеджер генерирует секрет, передаёт его через `--secret` и сохраняет в
+/// конфиг рядом с TG WS Proxy — иначе ссылка `tg://` не появляется.
+pub fn ensure_secret(ini: &Ini, port: u16) -> Result<String, String> {
+    let path = manager_config_path(ini);
+    let (_, _, current, _) = read_config_file(&path);
+    if valid_secret(&current) {
+        return Ok(current);
+    }
+    let (_, _, legacy, _) = read_config_file(&proxy_config_path());
+    let legacy_valid = valid_secret(&legacy);
+    let secret = if legacy_valid {
+        legacy
+    } else {
+        generate_secret()
+    };
+    if let Err(error) = write_config(&path, port, &secret) {
+        if legacy_valid {
+            log::warn(format!(
+                "Не удалось сохранить секрет рядом с TG WS Proxy ({}), использую старый config.json.",
+                error
+            ));
+            return Ok(secret);
+        }
+        return Err(error);
+    }
+    log::ok(format!(
+        "Секрет TG WS Proxy сохранён: {}",
+        path.to_string_lossy()
+    ));
+    Ok(secret)
+}
+
+fn write_config(path: &Path, port: u16, secret: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut value = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    value["host"] = serde_json::json!("127.0.0.1");
+    value["port"] = serde_json::json!(port);
+    value["secret"] = serde_json::json!(secret);
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| {
+        format!(
+            "не удалось сохранить секрет в {}: {}",
+            path.to_string_lossy(),
+            e
+        )
+    })
 }
 
 /// Режим запуска: "exe" (официальный файл с треем) или "quiet" (исходники без трея).
@@ -158,21 +276,23 @@ fn read_version_file(dir: &Path) -> String {
     textfile::read(&dir.join("version.txt")).trim().to_string()
 }
 
-fn read_proxy_config() -> (String, u16, String, String) {
+fn read_config_file(path: &Path) -> (String, u16, String, String) {
     let mut host = "127.0.0.1".to_string();
     let mut port = 1443u16;
     let mut secret = String::new();
     let mut error = String::new();
-    let path = proxy_config_path();
     if !path.is_file() {
         return (
             host,
             port,
             secret,
-            "файл конфигурации ещё не создан (появится после первого запуска)".to_string(),
+            format!(
+                "файл конфигурации ещё не создан: {}",
+                path.to_string_lossy()
+            ),
         );
     }
-    match std::fs::read(&path)
+    match std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string()))
     {
@@ -194,6 +314,25 @@ fn read_proxy_config() -> (String, u16, String, String) {
     (host, port, secret, error)
 }
 
+/// В тихом режиме приоритет у config.json рядом с TG WS Proxy, в exe-режиме —
+/// у старого `%APPDATA%\TgWsProxy`, который пишет официальный exe.
+fn read_proxy_config_for(ini: &Ini, quiet: bool) -> (String, u16, String, String) {
+    let manager = manager_config_path(ini);
+    let legacy = proxy_config_path();
+    let path = if quiet {
+        if manager.is_file() {
+            manager
+        } else {
+            legacy
+        }
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        manager
+    };
+    read_config_file(&path)
+}
+
 /// Текущее состояние прокси.
 pub fn get_state(ini: &Ini) -> TgState {
     let mut st = TgState {
@@ -201,12 +340,12 @@ pub fn get_state(ini: &Ini) -> TgState {
         port: 1443,
         ..Default::default()
     };
-    let (host, port, secret, config_error) = read_proxy_config();
+    let quiet = run_mode(ini) == "quiet";
+    let (host, port, secret, config_error) = read_proxy_config_for(ini, quiet);
     st.host = host;
     st.port = port;
     st.secret = secret;
     st.config_error = config_error;
-    let quiet = run_mode(ini) == "quiet";
     st.quiet = quiet;
 
     // 1. Путь из настроек.
@@ -225,6 +364,13 @@ pub fn get_state(ini: &Ini) -> TgState {
     // 3. Папка по умолчанию.
     if exe.is_none() {
         exe = find_exe_in(&default_dir());
+    }
+    // 3b. Прежний пользовательский путь (обновление со старой версии).
+    if exe.is_none() {
+        let legacy = legacy_dir();
+        if legacy != default_dir() {
+            exe = find_exe_in(&legacy);
+        }
     }
     // 4. Запущенный процесс.
     let procs = proxy_processes();
@@ -331,10 +477,25 @@ pub fn start(ini: &Ini) -> (String, bool) {
             );
         }
         if st.quiet_running {
-            return (
-                format!("TG WS Proxy уже запущен без трея (PID {}).", st.pid),
-                true,
-            );
+            if !valid_secret(&st.secret) {
+                // Старая тихая копия запущена без config.json: её секрет
+                // неизвестен. Останавливаем и запускаем с сохранённым секретом,
+                // иначе ссылка Telegram будет неверной.
+                let _ = tgsource::stop();
+                std::thread::sleep(Duration::from_millis(600));
+                if !tgsource::find_processes().is_empty() {
+                    return (
+                        "Не удалось остановить старый тихий TG WS Proxy — перезапустите его вручную."
+                            .to_string(),
+                        false,
+                    );
+                }
+            } else {
+                return (
+                    format!("TG WS Proxy уже запущен без трея (PID {}).", st.pid),
+                    true,
+                );
+            }
         }
         if st.running {
             return (
@@ -343,7 +504,11 @@ pub fn start(ini: &Ini) -> (String, bool) {
                 false,
             );
         }
-        return match tgsource::start(st.port, &st.secret) {
+        let secret = match ensure_secret(ini, st.port) {
+            Ok(secret) => secret,
+            Err(e) => return (format!("Не удалось создать секрет TG WS Proxy: {}", e), false),
+        };
+        return match tgsource::start(st.port, &secret) {
             Ok((_pid, message)) => {
                 // Даём прокси время открыть порт.
                 let deadline = Instant::now() + Duration::from_secs(6);
@@ -413,6 +578,36 @@ pub fn start(ini: &Ini) -> (String, bool) {
             false,
         ),
     }
+}
+
+/// Создать секрет и ссылку вручную (кнопка на странице «TG-прокси»).
+/// Для тихого режима перезапускает прокси, чтобы применить сохранённый секрет.
+pub fn create_link(ini: &Ini) -> (String, bool) {
+    let st = get_state(ini);
+    if st.quiet {
+        if !st.quiet_prepared {
+            return (
+                "Тихий режим не подготовлен: нажмите «Подготовить».".to_string(),
+                false,
+            );
+        }
+        if st.quiet_running {
+            let _ = tgsource::stop();
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        return start(ini);
+    }
+    if !st.installed {
+        return (
+            "TG WS Proxy не установлен. Установите его на странице «TG-прокси».".to_string(),
+            false,
+        );
+    }
+    if st.running {
+        let _ = stop(&st.dir);
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    start(ini)
 }
 
 /// Остановить только копии из указанной папки (и тихий режим, если запущен).
@@ -557,9 +752,43 @@ pub fn install(
 }
 
 /// Открыть ссылку tg:// в Telegram.
-pub fn open_in_telegram(link: &str) {
-    if !link.is_empty() {
-        sys::open_url(link);
+pub fn open_in_telegram(link: &str) -> bool {
+    if link.is_empty() {
+        return false;
+    }
+    sys::open_url(link)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_hex_secret_gets_dd_prefix() {
+        let st = TgState {
+            host: "127.0.0.1".to_string(),
+            port: 1443,
+            secret: "0123456789abcdef0123456789abcdef".to_string(),
+            ..Default::default()
+        };
+        assert!(st.link().contains("secret=dd0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn prefixed_secret_is_not_prefixed_twice() {
+        let st = TgState {
+            host: "127.0.0.1".to_string(),
+            port: 1443,
+            secret: "dd0123456789abcdef0123456789abcdef".to_string(),
+            ..Default::default()
+        };
+        assert!(st.link().contains("secret=dd0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn generated_secret_is_32_hex() {
+        let secret = generate_secret();
+        assert!(valid_secret(&secret));
     }
 }
 

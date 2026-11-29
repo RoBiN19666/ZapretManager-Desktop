@@ -14,6 +14,11 @@ pub mod util;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_TITLE: &str = "Zapret Manager";
 
+/// Заголовок окна с версией: `Zapret Manager v2.9.9`.
+pub fn full_title() -> String {
+    format!("{} v{}", APP_TITLE, APP_VERSION)
+}
+
 /// Пути, которые нужны всем частям приложения.
 pub mod build_info {
     pub const REPO: &str = "https://github.com/RoBiN19666/ZapretManager-Desktop";

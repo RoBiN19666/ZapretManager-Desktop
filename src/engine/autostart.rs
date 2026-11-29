@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::process;
+use super::secure;
 use super::sys;
 
 pub const TASK_NAME: &str = "ZapretManager";
@@ -25,6 +26,13 @@ pub fn enable(exe: &Path, start_minimized: bool) -> String {
     }
     if !exe.is_file() {
         return format!("Файл программы не найден: {}", exe.to_string_lossy());
+    }
+    // Задача запускается с HighestAvailable и без запроса UAC. Если exe лежит
+    // в каталоге, доступном на запись обычному пользователю, его можно
+    // подменить — это эскалация привилегий. Поэтому автозапуск разрешаем
+    // только из защищённого каталога.
+    if let Err(reason) = secure::check_manager_exe() {
+        return format!("Не удалось включить автозапуск: {}", reason);
     }
     let args = if start_minimized {
         format!("{} --tray", AUTOSTART_ARG)
@@ -83,6 +91,25 @@ pub fn disable() -> String {
         return format!("Не удалось удалить задачу автозапуска: {}", text);
     }
     "Автозапуск выключен.".to_string()
+}
+
+/// Убрать задачу, оставшуюся от старой версии и указывающую на exe в
+/// незащищённом каталоге. Иначе замена файла даст запуск от администратора
+/// при следующем входе в Windows.
+pub fn remove_if_unsafe() -> Option<String> {
+    if secure::manager_is_safe() || !is_enabled() {
+        return None;
+    }
+    let message = disable();
+    if message == "Автозапуск выключен." {
+        super::log::warn("Задача автозапуска указывала на незащищённую папку и удалена.");
+    } else {
+        super::log::warn(format!(
+            "Не удалось удалить небезопасную задачу автозапуска: {}",
+            message
+        ));
+    }
+    Some(message)
 }
 
 pub fn open_task_scheduler() {

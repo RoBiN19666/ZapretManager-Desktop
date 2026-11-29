@@ -65,6 +65,9 @@ jobs:
     env:
       SIGNING_AVAILABLE: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && secrets.SIGNPATH_API_TOKEN != '' }}
       CERT_AVAILABLE: ${{ secrets.SIGNING_PFX_BASE64 != '' }}
+      # SHA-256 сертификата издателя. Если задан, exe при сборке закрепляет
+      # именно этот сертификат и отказывается ставить самообновления с другим.
+      ZAPRET_SIGNER_SHA256: ${{ vars.ZAPRET_SIGNER_SHA256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -166,6 +169,7 @@ jobs:
         run: |
           $extra = @()
           if ($env:REQUIRE_SIGNATURE -eq 'true') { $extra += '-RequireSignature' }
+          if ($env:ZAPRET_SIGNER_SHA256) { $extra += @('-ExpectedSignerSha256', $env:ZAPRET_SIGNER_SHA256) }
           pwsh -NoProfile -ExecutionPolicy Bypass -File tools/verify-exe.ps1 dist/ZapretManager.exe @extra
 
       # Хэш считается после подписи: подпись меняет байты файла.

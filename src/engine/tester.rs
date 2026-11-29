@@ -192,6 +192,10 @@ impl StrategyTestRow {
     pub fn healthy_groups(&self) -> usize {
         self.groups.iter().filter(|g| g.healthy()).count()
     }
+    /// Максимальная задержка по группам — тай-брейк при равном счёте.
+    pub fn max_ms(&self) -> u64 {
+        self.groups.iter().map(|g| g.ms).max().unwrap_or(0)
+    }
     /// Оценка «как в официальном тесте»: сначала общее число прошедших
     /// целей, затем число рабочих сервисов (групп с ≥60 % целей).
     pub fn score(&self) -> (usize, usize) {
@@ -213,6 +217,7 @@ pub fn sort_rows(rows: &mut [StrategyTestRow]) {
         b_ok.cmp(&a_ok)
             .then_with(|| b.score().cmp(&a.score()))
             .then_with(|| b.total().cmp(&a.total()))
+            .then_with(|| a.max_ms().cmp(&b.max_ms()))
             .then_with(|| a.strategy_name.cmp(&b.strategy_name))
     });
 }

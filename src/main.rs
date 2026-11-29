@@ -64,9 +64,11 @@ fn main() {
         || has_flag(&args, "--tg-stop")
         || has_flag(&args, "--selftest")
         || arg_value(&args, "--check-site").is_some();
+    // Задача автозапуска и небезопасная служба проверяются в UI, чтобы
+    // предупреждения были в стиле приложения (см. App::new).
     if shot.is_none() && !headless && !sys::acquire_single_instance("ZapretManagerRust_SingleInstance") {
         for _ in 0..6 {
-            if sys::activate_window("Zapret Manager") {
+            if sys::activate_window(&zapret_manager::full_title()) {
                 log::info("Передал запрос на показ окна уже запущенному экземпляру.");
                 return;
             }

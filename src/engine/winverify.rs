@@ -8,6 +8,15 @@
 
 use std::path::Path;
 
+#[cfg(windows)]
+use windows_sys::Win32::Security::Cryptography::{
+    CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+    CertGetCertificateContextProperty, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+    CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA256_HASH_PROP_ID,
+    CMSG_SIGNER_CERT_INFO_PARAM, HCERTSTORE,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureState {
     /// Подписи нет (обычный случай для неподписанной сборки).
@@ -101,6 +110,160 @@ fn verify_raw(path: &Path) -> i32 {
 
         status
     }
+}
+
+/// Проверить подпись и закрепить издателя по SHA-256 сертификата.
+///
+/// `WinVerifyTrust` отвечает только на вопрос «подпись доверенная», но не
+/// «кем подписано»: подойдёт любой сертификат публичного УЦ. Для
+/// самообновления этого мало — закрепляем конкретный сертификат.
+pub fn check_pinned(path: &Path, expected_sha256: &str) -> Result<(), String> {
+    let state = check(path);
+    if !state.is_valid() {
+        return Err(format!("подпись файла: {}", state.text()));
+    }
+    let actual = signer_sha256(path)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "файл подписан другим сертификатом (ожидали {}…, получили {}…) — обновление отменено",
+            &expected_sha256[..12.min(expected_sha256.len())],
+            &actual[..12.min(actual.len())]
+        ));
+    }
+    Ok(())
+}
+
+/// SHA-256 сертификата, которым подписан PE-файл.
+#[cfg(windows)]
+pub fn signer_sha256(path: &Path) -> Result<String, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    let file_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut encoding: u32 = 0;
+    let mut content: u32 = 0;
+    let mut format: u32 = 0;
+    let mut store: HCERTSTORE = std::ptr::null_mut();
+    let mut msg: *mut c_void = std::ptr::null_mut();
+    let found = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            file_w.as_ptr() as *const c_void,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            &mut encoding,
+            &mut content,
+            &mut format,
+            &mut store,
+            &mut msg,
+            std::ptr::null_mut(),
+        )
+    };
+    if found == 0 {
+        return Err(format!(
+            "не удалось прочитать подпись ({}). Возможно, файл не подписан",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut cert: *mut CERT_CONTEXT = std::ptr::null_mut();
+    let result = (|| {
+        if msg.is_null() {
+            return Err("в файле нет встроенной Authenticode-подписи".to_string());
+        }
+        let mut size: u32 = 0;
+        if unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_CERT_INFO_PARAM,
+                0,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        } == 0
+            || size == 0
+        {
+            return Err("не удалось получить сертификат подписанта".to_string());
+        }
+        // `CERT_INFO` содержит указатели и требует выравнивания, поэтому
+        // выделяем буфер в u64, а не в u8.
+        let mut buf = vec![0u64; (size as usize + 7) / 8];
+        if unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_CERT_INFO_PARAM,
+                0,
+                buf.as_mut_ptr() as *mut c_void,
+                &mut size,
+            )
+        } == 0
+        {
+            return Err("не удалось разобрать сертификат подписанта".to_string());
+        }
+        cert = unsafe {
+            CertFindCertificateInStore(
+                store,
+                encoding,
+                0,
+                CERT_FIND_SUBJECT_CERT,
+                buf.as_ptr() as *const c_void,
+                std::ptr::null(),
+            )
+        };
+        if cert.is_null() {
+            return Err("сертификат подписанта не найден в хранилище подписи".to_string());
+        }
+        let mut hash_len: u32 = 0;
+        if unsafe {
+            CertGetCertificateContextProperty(
+                cert,
+                CERT_SHA256_HASH_PROP_ID,
+                std::ptr::null_mut(),
+                &mut hash_len,
+            )
+        } == 0
+            || hash_len == 0
+            || hash_len > 64
+        {
+            return Err("не удалось получить SHA-256 сертификата подписанта".to_string());
+        }
+        let mut hash = vec![0u8; hash_len as usize];
+        if unsafe {
+            CertGetCertificateContextProperty(
+                cert,
+                CERT_SHA256_HASH_PROP_ID,
+                hash.as_mut_ptr() as *mut c_void,
+                &mut hash_len,
+            )
+        } == 0
+        {
+            return Err("не удалось прочитать SHA-256 сертификата подписанта".to_string());
+        }
+        Ok(crate::util::hex_lower(&hash))
+    })();
+
+    unsafe {
+        if !cert.is_null() {
+            CertFreeCertificateContext(cert);
+        }
+        if !msg.is_null() {
+            CryptMsgClose(msg);
+        }
+        if !store.is_null() {
+            CertCloseStore(store, 0);
+        }
+    }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn signer_sha256(_path: &Path) -> Result<String, String> {
+    Err("проверка подписи доступна только в Windows".to_string())
 }
 
 fn map_hr(status: i32) -> SignatureState {

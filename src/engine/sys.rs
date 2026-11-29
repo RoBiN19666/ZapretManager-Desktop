@@ -25,8 +25,9 @@ use windows_sys::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SHELLEXECUTE
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, LoadImageW, MessageBoxW,
     SendMessageW, SetClassLongPtrW, SetForegroundWindow, ShowWindow, GCLP_HICON, GCLP_HICONSM,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, SM_CXICON, SM_CXSMICON, SW_RESTORE, SW_SHOWNORMAL, WM_SETICON,
+    ICON_BIG, ICON_SMALL, IDYES, IMAGE_ICON, MB_DEFBUTTON1, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, SM_CXICON, SM_CXSMICON, SW_RESTORE,
+    SW_SHOWNORMAL, WM_SETICON,
 };
 
 use crate::util::LocalDateTime;
@@ -117,6 +118,18 @@ pub fn message_box(text: &str, title: &str, kind: MsgKind) {
     }
 }
 
+/// Вопрос «Да/Нет»; `true` — пользователь выбрал «Да».
+pub fn message_box_yes_no(text: &str, title: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(text).as_ptr(),
+            wide(title).as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_DEFBUTTON1,
+        ) == IDYES
+    }
+}
+
 fn shell_execute(verb: &str, file: &str, params: Option<&str>, cwd: Option<&str>) -> bool {
     let verb_w = wide(verb);
     let file_w = wide(file);
@@ -162,13 +175,16 @@ pub fn select_in_explorer(file: &Path) {
 /// Разрешаем только `http`/`https`: адрес может прийти из ответа GitHub API,
 /// и при подмене ответа `file:` или путь к локальной программе запустили бы
 /// её одним кликом.
-pub fn open_url(url: &str) {
+pub fn open_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("tg://"))
+    {
         crate::engine::log::warn(format!("Отклонён адрес для открытия: {}", url));
-        return;
+        return false;
     }
-    let _ = shell_execute("open", url, None, None);
+    shell_execute("open", url, None, None)
 }
 
 /// Собрать параметры командной строки с корректным квотированием.

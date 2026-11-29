@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, FontId, RichText, CornerRadius, Sense, Stroke, Vec2};
 
 use crate::engine::appprobe::AppEntry;
+use crate::engine::autostart;
 use crate::engine::autotune::{ApplyReport, AutoReport};
 use crate::engine::config::Ini;
 use crate::engine::diagnostics::CheckResult;
@@ -19,6 +20,8 @@ use crate::engine::lists::{ListChanges, ListNote};
 use crate::engine::log::{self, LogLevel, LogLine};
 use crate::engine::ops::{FakeFile, HostsStatus, RuntimeState, StartResult, ZapretOps};
 use crate::engine::paths;
+use crate::engine::relocate::{self, RelocationPrompt};
+use crate::engine::secure;
 use crate::engine::service;
 use crate::engine::tgproxy::{self, TgState};
 use crate::engine::tester;
@@ -249,6 +252,7 @@ pub struct TestState {
     pub auto_cancel: Arc<AtomicBool>,
     pub auto_base: String,
     pub auto_limit: usize,
+    pub auto_save_name: String,
     pub auto_apply_running: bool,
     pub auto_apply_stage: String,
 }
@@ -282,6 +286,7 @@ impl Default for TestState {
             auto_cancel: Arc::new(AtomicBool::new(false)),
             auto_base: String::new(),
             auto_limit: 120,
+            auto_save_name: String::new(),
             auto_apply_running: false,
             auto_apply_stage: String::new(),
         }
@@ -534,16 +539,30 @@ pub struct ToolsState {
     pub setup_open: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SetupPreset {
+    Basic,
+    Luxury,
+}
+
 pub struct WizardState {
     pub zapret_dir: String,
     pub tg_dir: String,
     pub install_zapret: bool,
     pub install_tg: bool,
+    /// Предупреждение о незащищённой папке zapret (показывается сразу при выборе).
+    pub zapret_warning: String,
+    /// 0 — выбор папок, 1 — выбор пресета настройки.
+    pub step: u8,
+    pub preset: SetupPreset,
     pub stage: String,
     pub progress: u32,
     pub running: bool,
+    pub started: Option<std::time::Instant>,
     pub error: String,
     pub done: bool,
+    /// Последнее сохранённое состояние мастера (чтобы не писать ini каждый кадр).
+    pub saved_signature: String,
 }
 
 pub struct Pages {
@@ -588,6 +607,7 @@ pub struct Confirm {
     pub ok_text: String,
     pub danger: bool,
     pub action: Option<Box<dyn FnOnce(&mut App)>>,
+    pub cancel_action: Option<Box<dyn FnOnce(&mut App)>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +655,6 @@ pub struct App {
     auto_heal_attempts: u32,
     auto_heal_last: Instant,
     pub(crate) about_logo: Option<egui::TextureHandle>,
-    pub(crate) sidebar_logo: Option<egui::TextureHandle>,
     pub(crate) about_boosty: Option<egui::TextureHandle>,
     pub(crate) about_donation: Option<egui::TextureHandle>,
     pub(crate) winws_mem: Option<u64>,
@@ -719,7 +738,6 @@ impl App {
             auto_heal_attempts: 0,
             auto_heal_last: Instant::now(),
             about_logo: None,
-            sidebar_logo: None,
             about_boosty: None,
             about_donation: None,
             winws_mem: None,
@@ -808,19 +826,87 @@ impl App {
                 LogLevel::Warn,
             );
         }
-        // Первый запуск: показываем мастер настройки. В тихом
-        // автозапуске и в режиме снимков окно не открываем.
-        if app.shot.is_none()
-            && !start_hidden
-            && !autostart_mode
-            && app.ini.get("SetupDone", "").trim().is_empty()
-        {
-            app.open_wizard();
+        // Первый запуск: сначала предупреждение о небезопасной службе и
+        // перенос/обновление — всё встроенными окнами, затем мастер.
+        if app.shot.is_none() && !start_hidden && !autostart_mode && sys::is_admin() {
+            let mut note: Option<String> = None;
+            if let Some(message) = autostart::remove_if_unsafe() {
+                log::warn(format!("Автозапуск: {}", message));
+                note = Some(if message.starts_with("Не удалось") {
+                    format!(
+                        "Не удалось отключить автозапуск: {}. Перенесите ZapretManager.exe \
+                         в C:\\Program Files\\ZapretManager и удалите задачу вручную.",
+                        message
+                    )
+                } else {
+                    "Автозапуск отключён: ZapretManager.exe находится в папке, доступной \
+                     на запись обычному пользователю. Перенесите программу в C:\\Program \
+                     Files и включите автозапуск заново."
+                        .to_string()
+                });
+            }
+            if let Some(root) = crate::engine::ops::unsafe_service_root() {
+                let mut body = format!(
+                    "Служба zapret установлена из папки:\n{}\n\n\
+                     Эта папка доступна на запись обычному пользователю. Любой процесс \
+                     может подменить winws.exe или WinDivert64.sys, и служба запустит его \
+                     как SYSTEM.\n\n\
+                     Удалить службу сейчас?",
+                    root
+                );
+                if let Some(note) = &note {
+                    body.push_str("\n\n");
+                    body.push_str(note);
+                }
+                app.confirm_with_cancel(
+                    "Небезопасная служба",
+                    &body,
+                    "Удалить службу",
+                    true,
+                    |app| {
+                        if let Some(message) =
+                            crate::engine::ops::remove_unsafe_service()
+                        {
+                            log::warn(format!("Небезопасная служба удалена: {}", message));
+                            app.notify(message, LogLevel::Warn);
+                        }
+                        app.after_startup_security();
+                    },
+                    move |app| {
+                        log::warn(format!(
+                            "Служба zapret оставлена в незащищённой папке {}; запуск службы \
+                             и переустановка из неё заблокированы.",
+                            root
+                        ));
+                        app.after_startup_security();
+                    },                );
+                return app;
+            }
+            if let Some(note) = note {
+                app.notify(note, LogLevel::Warn);
+            }
         }
-        if shot_page.as_deref() == Some("wizard") {
+        app.after_startup_security();
+        if matches!(shot_page.as_deref(), Some("wizard") | Some("wizard-preset")) {
             app.open_wizard();
+            if shot_page.as_deref() == Some("wizard-preset") {
+                if let Some(wizard) = app.pages.wizard.as_mut() {
+                    wizard.step = 1;
+                }
+            }
         }
         app
+    }
+
+    fn after_startup_security(&mut self) {
+        if self.shot.is_some() || self.start_hidden || self.autostart_mode {
+            return;
+        }
+        if let Some(prompt) = relocate::pending(&self.ini) {
+            self.prompt_relocation(prompt);
+        } else if self.ini.get("SetupDone", "").trim().is_empty() {
+            self.open_wizard();
+        }
     }
 
     pub(crate) fn on_navigate(&mut self, page: Page) {
@@ -975,7 +1061,76 @@ impl App {
             ok_text: ok_text.to_string(),
             danger,
             action: Some(Box::new(action)),
+            cancel_action: None,
         });
+    }
+
+    pub fn confirm_with_cancel(
+        &mut self,
+        title: &str,
+        body: &str,
+        ok_text: &str,
+        danger: bool,
+        action: impl FnOnce(&mut App) + 'static,
+        cancel_action: impl FnOnce(&mut App) + 'static,
+    ) {
+        self.update_notice_open = false;
+        self.confirm = Some(Confirm {
+            title: title.to_string(),
+            body: body.to_string(),
+            ok_text: ok_text.to_string(),
+            danger,
+            action: Some(Box::new(action)),
+            cancel_action: Some(Box::new(cancel_action)),
+        });
+    }
+
+    fn prompt_relocation(&mut self, prompt: RelocationPrompt) {
+        let action = prompt.action;
+        self.confirm_with_cancel(
+            &prompt.title,
+            &prompt.body,
+            &prompt.ok_text,
+            false,
+            move |app| match relocate::execute(action) {
+                Ok(()) => {
+                    app.exit_requested = true;
+                }
+                Err(error) => {
+                    log::error(format!("Перенос в Program Files не удался: {}", error));
+                    app.relocation_error(error);
+                }
+            },
+            |app| {
+                app.ini.set_bool("PortableMode", true);
+                let _ = app.ini.save();
+                app.open_wizard();
+            },
+        );
+    }
+
+    fn relocation_error(&mut self, error: String) {
+        let body = format!(
+            "{}\n\nМожно продолжить в портативном режиме: служба и автозапуск \
+             будут недоступны.",
+            error
+        );
+        self.confirm_with_cancel(
+            "Не удалось перенести программу",
+            &body,
+            "Продолжить портативно",
+            true,
+            |app| {
+                app.ini.set_bool("PortableMode", true);
+                let _ = app.ini.save();
+                app.open_wizard();
+            },
+            |app| {
+                app.ini.set_bool("PortableMode", true);
+                let _ = app.ini.save();
+                app.open_wizard();
+            },
+        );
     }
 
     /// Не запускать вторую операцию поверх текущей.
@@ -1198,7 +1353,7 @@ impl App {
         let ini = self.ini.clone();
         let _ = ini.save();
         let local = self.install.version.clone();
-        let tg_installed = tgproxy::get_state(&ini).installed;
+        let tg_installed = self.pages.tg.state.installed;
         self.spawn_bg(move |tx| {
             let _ = tx.send(Msg::SelfCheck(Box::new(crate::engine::update::self_check(true))));
             let _ = tx.send(Msg::Compare(Box::new(
@@ -1407,6 +1562,14 @@ impl App {
                             self.pages.test.auto_candidates = report.candidates;
                             self.pages.test.auto_best = report.best.clone();
                             self.pages.test.auto_best_file = report.best_file.clone();
+                            if self.pages.test.auto_save_name.trim().is_empty() {
+                                let base = self.pages.test.auto_base.trim();
+                                self.pages.test.auto_save_name = if base.is_empty() {
+                                    "Моя стратегия".to_string()
+                                } else {
+                                    format!("{} (моя)", base)
+                                };
+                            }
                             let mut rows = report.rows;
                             tester::sort_rows(&mut rows);
                             let best = rows
@@ -1601,7 +1764,18 @@ impl App {
                         message.push_str(" · ");
                         message.push_str(&line);
                     }
-                    self.notify(message, LogLevel::Ok);
+                    if let Err(reason) =
+                        secure::check_zapret_root(std::path::Path::new(&self.install.root))
+                    {
+                        log::warn(format!("Папка zapret не защищена: {}", reason));
+                        message.push_str(
+                            "\nВнимание: папка не защищена — служба и автозапуск будут \
+                             недоступны. Перенесите её в C:\\Program Files.",
+                        );
+                        self.notify(message, LogLevel::Warn);
+                    } else {
+                        self.notify(message, LogLevel::Ok);
+                    }
                 }
                 Msg::Uninstalled(result) => {
                     match result {
@@ -2107,6 +2281,9 @@ impl App {
         };
         // Esc отменяет действие, как в обычном диалоге.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Some(action) = confirm.cancel_action.take() {
+                action(self);
+            }
             return;
         }
         let mut close = false;
@@ -2163,7 +2340,9 @@ impl App {
                 action(self);
             }
         } else if close {
-            // просто закрываем
+            if let Some(action) = confirm.cancel_action.take() {
+                action(self);
+            }
         } else {
             self.confirm = Some(confirm);
         }
@@ -2214,53 +2393,6 @@ impl App {
             .resizable(false)
             .frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(egui::Margin::same(0)))
             .show(ctx, |ui| {
-                ui.add_space(18.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(18.0);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 38.0), Sense::hover());
-                    if self.sidebar_logo.is_none() {
-                        if let Some(image) = crate::ui::assets::app_icon_image() {
-                            self.sidebar_logo = Some(ctx.load_texture(
-                                "sidebar-logo",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    }
-                    if let Some(logo) = &self.sidebar_logo {
-                        ui.painter().image(
-                            logo.id(),
-                            rect,
-                            egui::Rect::from_min_max(
-                                egui::pos2(0.0, 0.0),
-                                egui::pos2(1.0, 1.0),
-                            ),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        ui.painter().rect_filled(rect, CornerRadius::same(9), p.accent);
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Z",
-                            FontId::new(19.0, egui::FontFamily::Name("bold".into())),
-                            p.on_accent,
-                        );
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Zapret Manager")
-                                .size(15.0)
-                                .strong()
-                                .color(p.text),
-                        );
-                        ui.label(
-                            RichText::new(format!("v{}", crate::APP_VERSION))
-                                .size(11.0)
-                                .color(p.text_muted),
-                        );
-                    });
-                });
                 ui.add_space(22.0);
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
@@ -2643,10 +2775,27 @@ impl eframe::App for App {
             if self.ini.get_bool("AutostartZapret", true) && self.install.is_valid() {
                 if let Some(s) = self.pick_strategy() {
                     if !self.state.winws_running && self.state.service_status != "работает" {
-                        let ops = ZapretOps::new(self.install.clone());
-                        std::thread::spawn(move || {
-                            let _ = ops.start(&s);
-                        });
+                        // Автозапуск идёт без UAC-подтверждения, поэтому
+                        // запускать winws из незащищённой папки нельзя даже
+                        // вручную-подобным путём.
+                        if let Err(reason) =
+                            secure::check_zapret_root(std::path::Path::new(&self.install.root))
+                        {
+                            log::warn(format!(
+                                "Автозапуск: папка zapret небезопасна, ускорение не запускаю: {}",
+                                reason
+                            ));
+                            self.notify(
+                                "Автозапуск: папка zapret не защищена — ускорение не запущено. \
+                                 Перенесите её в C:\\Program Files.",
+                                LogLevel::Warn,
+                            );
+                        } else {
+                            let ops = ZapretOps::new(self.install.clone());
+                            std::thread::spawn(move || {
+                                let _ = ops.start(&s);
+                            });
+                        }
                     }
                 }
             }

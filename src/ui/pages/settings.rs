@@ -461,11 +461,16 @@ impl App {
                     } else {
                         autostart::disable()
                     };
-                    let ok = !message.starts_with("Не удалось") && !message.contains("нужны права");
+                    let ok = message.starts_with("Автозапуск включён")
+                        || message == "Автозапуск выключен.";
                     let _ = tx.send(crate::ui::app::Msg::Notify(
                         message,
                         if ok { LogLevel::Ok } else { LogLevel::Error },
                     ));
+                    if !ok {
+                        // Вернуть тумблер в фактическое состояние.
+                        let _ = tx.send(crate::ui::app::Msg::Autostart(!autostart_on));
+                    }
                 });
             }
             let mut close_tray = self.ini.get_bool("CloseToTray", true);

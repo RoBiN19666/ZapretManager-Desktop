@@ -172,7 +172,12 @@ impl App {
                     });
                 ui.add_space(8.0);
                 ui.label(RichText::new("Глубина:").size(12.0).color(p.text_dim));
-                for (limit, label) in [(40usize, "быстро"), (120, "долго"), (250, "очень долго")] {
+                for (limit, label) in [
+                    (40usize, "быстро"),
+                    (120, "долго"),
+                    (250, "очень долго"),
+                    (400, "самый долгий"),
+                ] {
                     if w::mode_button(
                         ui,
                         &p,
@@ -185,6 +190,13 @@ impl App {
                     }
                 }
             });
+            if self.pages.test.auto_limit >= 400 {
+                w::small(
+                    ui,
+                    &p,
+                    "Максимум: парные и тройные комбинации, топ-10 с глубокой проверкой и повторная проверка топ-3. Может занять десятки минут.",
+                );
+            }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if self.pages.test.auto_running {
@@ -216,6 +228,46 @@ impl App {
                     crate::engine::sys::open_folder(std::path::Path::new(&self.install.root));
                 }
             });
+            if let Some(file) = self.pages.test.auto_best_file.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Сохранить как:")
+                            .size(11.5)
+                            .color(p.text_dim),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.pages.test.auto_save_name)
+                            .desired_width(240.0)
+                            .hint_text("Название стратегии"),
+                    );
+                    if w::secondary(ui, &p, "Сохранить стратегию").clicked() {
+                        let name = self.pages.test.auto_save_name.clone();
+                        self.save_auto_named(file.clone(), name);
+                    }
+                });
+            }
+            let saved = autotune::saved_names(&self.ini);
+            if !saved.is_empty() {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("Сохранённые стратегии")
+                        .size(11.5)
+                        .color(p.text_dim),
+                );
+                let mut delete_name: Option<String> = None;
+                for name in saved {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&name).size(11.5).color(p.text));
+                        if w::ghost(ui, &p, "Удалить").clicked() {
+                            delete_name = Some(name.clone());
+                        }
+                    });
+                }
+                if let Some(name) = delete_name {
+                    self.delete_saved_strategy(name);
+                }
+            }
             if self.pages.test.auto_running {
                 let ratio = if self.pages.test.auto_total > 0 {
                     self.pages.test.auto_done as f32 / self.pages.test.auto_total as f32
@@ -575,6 +627,50 @@ impl App {
             );
             let _ = tx.send(Msg::AutoDone(result));
         });
+    }
+
+    fn save_auto_named(&mut self, file: std::path::PathBuf, name: String) {
+        match autotune::save_named(&self.install, &mut self.ini, &file, &name) {
+            Ok((saved, path)) => {
+                self.install.rescan();
+                self.pages.test.auto_save_name.clear();
+                self.notify(
+                    format!(
+                        "Стратегия «{}» сохранена: {}",
+                        saved,
+                        path.to_string_lossy()
+                    ),
+                    LogLevel::Ok,
+                );
+            }
+            Err(e) => self.notify(
+                format!("Не удалось сохранить стратегию: {}", e),
+                LogLevel::Error,
+            ),
+        }
+    }
+
+    fn delete_saved_strategy(&mut self, name: String) {
+        let body = format!(
+            "Удалить сохранённую стратегию «{}»? Файл .bat будет удалён из папки zapret.",
+            name
+        );
+        self.confirm(
+            "Удалить стратегию?",
+            &body,
+            "Удалить",
+            true,
+            move |app| match autotune::delete_named(&app.install, &mut app.ini, &name) {
+                Ok(message) => {
+                    app.install.rescan();
+                    app.notify(message, LogLevel::Ok);
+                }
+                Err(e) => app.notify(
+                    format!("Не удалось удалить стратегию: {}", e),
+                    LogLevel::Error,
+                ),
+            },
+        );
     }
 
     fn apply_auto_best(&mut self, file: std::path::PathBuf) {

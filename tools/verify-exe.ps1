@@ -15,7 +15,11 @@ param(
     [string]$Path,
 
     # В релизной ветке подпись обязательна: без неё скрипт падает.
-    [switch]$RequireSignature
+    [switch]$RequireSignature,
+
+    # SHA-256 сертификата издателя (не файла). Если задан, подпись должна быть
+    # именно от этого сертификата — иначе self-update не должен её принимать.
+    [string]$ExpectedSignerSha256 = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,8 +69,26 @@ if ($upx) {
 $sig = Get-AuthenticodeSignature -LiteralPath $item.FullName
 $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
 
+$signerSha256 = $null
+if ($sig.SignerCertificate) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $raw = $sha.ComputeHash($sig.SignerCertificate.RawData)
+    } finally {
+        $sha.Dispose()
+    }
+    $signerSha256 = ([System.BitConverter]::ToString($raw)).Replace('-', '').ToLowerInvariant()
+}
+
 if ($RequireSignature -and $sig.Status -ne 'Valid') {
     $problems.Add("Authenticode signature is required but status is '$($sig.Status)'")
+}
+if (-not [string]::IsNullOrWhiteSpace($ExpectedSignerSha256)) {
+    if ($sig.Status -ne 'Valid') {
+        $problems.Add("expected signer $ExpectedSignerSha256, but signature is '$($sig.Status)'")
+    } elseif ($signerSha256 -ne $ExpectedSignerSha256.Trim().ToLowerInvariant()) {
+        $problems.Add("signer certificate mismatch: expected $ExpectedSignerSha256, got $signerSha256")
+    }
 }
 
 Write-Host ''
@@ -80,6 +102,7 @@ Write-Host ("UPX:       {0}" -f $(if ($upx) { 'yes' } else { 'no' }))
 Write-Host ("Signature: {0}" -f $sig.Status)
 if ($sig.SignerCertificate) {
     Write-Host ("Signer:    {0}" -f $sig.SignerCertificate.Subject)
+    Write-Host ("Signer SHA-256: {0}" -f $signerSha256)
 }
 Write-Host ("SHA-256:   {0}" -f $hash)
 Write-Host ''

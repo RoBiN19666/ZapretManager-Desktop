@@ -19,6 +19,8 @@ pub mod netcheck;
 pub mod ops;
 pub mod paths;
 pub mod prefs;
+pub mod relocate;
+pub mod secure;
 pub mod selftest;
 pub mod process;
 pub mod service;

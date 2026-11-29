@@ -8,6 +8,7 @@ use super::gamefilter::GameFilterState;
 use super::install::ZapretInstall;
 use super::ops::ZapretOps;
 use super::process;
+use super::secure;
 use super::service;
 use super::sys;
 use super::textfile;
@@ -297,6 +298,25 @@ pub fn run(
         );
         if snap.status != "работает" {
             b.action("restart_service", "Перезапустить службу");
+        }
+    }
+    if valid {
+        match secure::check_zapret_root(Path::new(&install.root)) {
+            Ok(()) => b.add(
+                "Безопасность",
+                "Права папки zapret",
+                Severity::Ok,
+                "Папка доступна на запись только администраторам.".to_string(),
+                "",
+            ),
+            Err(reason) => b.add(
+                "Безопасность",
+                "Права папки zapret",
+                Severity::Error,
+                reason,
+                "Служба и автозапуск запускаются с повышенными правами. \
+                 Перенесите папку в C:\\Program Files или ограничьте права через icacls.",
+            ),
         }
     }
     if valid {

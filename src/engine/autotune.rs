@@ -437,7 +437,8 @@ pub fn build_plan(
     base_name: &str,
     limit: usize,
 ) -> Result<Vec<Candidate>, String> {
-    let limit = limit.clamp(5, 400);
+    let limit = limit.clamp(5, 600);
+    let thorough = limit >= 400;
     let base = install
         .find_strategy(base_name)
         .cloned()
@@ -473,6 +474,34 @@ pub fn build_plan(
         .iter()
         .map(|section| section_candidates(section, &pools))
         .collect();
+
+    // Сначала пробуем несколько парных изменений в каждой секции: одиночные
+    // замены часто не раскрывают fake/split-режимы, а при глубине 40 до пар
+    // в конце списка дело не доходило.
+    for (si, candidates) in per_section.iter().enumerate() {
+        let mut used = 0usize;
+        for (label, changes) in candidates
+            .iter()
+            .filter(|(label, _)| label.contains(';'))
+        {
+            if used >= if thorough { 8 } else { 4 } || variants.len() + 1 >= limit {
+                break;
+            }
+            let mut next = sections.clone();
+            let mut ok = true;
+            for (key, value) in changes {
+                if !replace_key(&mut next[si], key, value) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                push(label.clone(), next, &mut variants);
+                used += 1;
+            }
+        }
+    }
+
     let mut round = 0usize;
     'outer: loop {
         let mut progressed = false;
@@ -502,12 +531,60 @@ pub fn build_plan(
         round += 1;
     }
 
+    // «Самый долгий» режим: добавляем тройные комбинации внутри секции
+    // (например, режим + repeats + split-pos/fooling). Именно они чаще всего
+    // дают рабочий обход там, где одиночные и парные замены не помогают.
+    if thorough && variants.len() + 1 < limit {
+        'triples: for (si, candidates) in per_section.iter().enumerate() {
+            let singles: Vec<_> = candidates
+                .iter()
+                .filter(|(label, _)| !label.contains(';'))
+                .take(16)
+                .collect();
+            let pairs: Vec<_> = candidates
+                .iter()
+                .filter(|(label, _)| label.contains(';'))
+                .take(16)
+                .collect();
+            for (pair_label, pair_changes) in &pairs {
+                for (single_label, single_changes) in &singles {
+                    if variants.len() + 1 >= limit {
+                        break 'triples;
+                    }
+                    if pair_changes.iter().any(|(key, _)| {
+                        single_changes
+                            .iter()
+                            .any(|(other, _)| key.eq_ignore_ascii_case(other))
+                    }) {
+                        continue;
+                    }
+                    let mut next = sections.clone();
+                    let mut ok = true;
+                    for (key, value) in pair_changes.iter().chain(single_changes.iter()) {
+                        if !replace_key(&mut next[si], key, value) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        push(
+                            format!("{} + {}", pair_label, single_label),
+                            next,
+                            &mut variants,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Если одиночных не хватило — комбинируем изменения из разных секций
     // детерминированным перебором.
     if variants.len() + 1 < limit {
         let mut all_changes: Vec<(usize, String, Vec<(String, String)>)> = Vec::new();
         for (si, section) in sections.iter().enumerate() {
-            for (label, changes) in section_candidates(section, &pools).into_iter().take(24) {
+            let take = if thorough { 48 } else { 24 };
+            for (label, changes) in section_candidates(section, &pools).into_iter().take(take) {
                 all_changes.push((si, label, changes));
             }
         }
@@ -519,10 +596,13 @@ pub fn build_plan(
             if si1 != si2 {
                 let mut next = sections.clone();
                 let mut ok = true;
-                for (key, value) in ch1.iter().chain(ch2.iter()) {
-                    if !replace_key(&mut next[si1], key, value)
-                        && !replace_key(&mut next[si2], key, value)
-                    {
+                for (key, value) in &ch1 {
+                    if !replace_key(&mut next[si1], key, value) {
+                        ok = false;
+                    }
+                }
+                for (key, value) in &ch2 {
+                    if !replace_key(&mut next[si2], key, value) {
                         ok = false;
                     }
                 }
@@ -535,6 +615,37 @@ pub fn build_plan(
                 }
             }
             i += 1;
+        }
+
+        if thorough && variants.len() + 1 < limit {
+            let mut i = 0usize;
+            while variants.len() + 1 < limit && i < all_changes.len() {
+                let (si1, label1, ch1) = all_changes[i].clone();
+                let len = all_changes.len().max(1);
+                let j = (i * 7 + 3) % len;
+                let k = (i * 13 + 5) % len;
+                let (si2, label2, ch2) = all_changes[j].clone();
+                let (si3, label3, ch3) = all_changes[k].clone();
+                if si1 != si2 && si1 != si3 && si2 != si3 {
+                    let mut next = sections.clone();
+                    let mut ok = true;
+                    for (si, changes) in [(si1, &ch1), (si2, &ch2), (si3, &ch3)] {
+                        for (key, value) in changes {
+                            if !replace_key(&mut next[si], key, value) {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        push(
+                            format!("{} + {} + {}", label1, label2, label3),
+                            next,
+                            &mut variants,
+                        );
+                    }
+                }
+                i += 1;
+            }
         }
     }
 
@@ -616,11 +727,88 @@ pub fn run_search(
         cancelled,
     );
     tester::sort_rows(&mut rows);
+
+    // Один прогон по сети бывает шумным: лучший вариант мог выиграть случайно.
+    // Перепроверяем топ с глубокой проверкой и берём минимум по каждой цели.
+    // В максимальном режиме — два раунда: топ-10, затем топ-3.
+    let thorough = limit >= 400;
+    let rounds = if thorough { 2 } else { 1 };
+    let mut offset = rows.len();
+    for round in 0..rounds {
+        if cancelled() {
+            break;
+        }
+        let top_n = if thorough {
+            if round == 0 { 10 } else { 3 }
+        } else {
+            5
+        };
+        let top_names: Vec<String> = rows
+            .iter()
+            .filter(|r| r.best_candidate() && r.passed() > 0)
+            .take(top_n)
+            .map(|r| r.strategy_name.clone())
+            .collect();
+        let top_defs: Vec<StrategyDef> = top_names
+            .iter()
+            .filter_map(|name| {
+                plan.iter()
+                    .find(|c| c.name == *name)
+                    .map(|c| StrategyDef {
+                        file: c.file.clone(),
+                        name: c.name.clone(),
+                        short_name: c.name.clone(),
+                        kind: StrategyKind::Other,
+                        description: "Автоподбор".to_string(),
+                        warning: false,
+                        order: 0,
+                    })
+            })
+            .collect();
+        if top_defs.is_empty() {
+            break;
+        }
+        let deep_options = TesterOptions {
+            timeout_ms: options.timeout_ms,
+            deep_check: true,
+            restore_after: options.restore_after,
+        };
+        let deep_rows = tester::run_candidates(
+            install,
+            &top_defs,
+            selected_groups,
+            &deep_options,
+            |done, total, name| {
+                progress(
+                    offset + done,
+                    offset + total,
+                    &format!(
+                        "Проверка лучших{}{}: {}",
+                        if thorough {
+                            format!(", раунд {}", round + 1)
+                        } else {
+                            String::new()
+                        },
+                        if round == 0 { "" } else { " (повтор)" },
+                        name
+                    ),
+                );
+            },
+            |_| {},
+            cancelled,
+        );
+        offset += top_defs.len();
+        if deep_rows.is_empty() {
+            break;
+        }
+        merge_stability(&mut rows, &deep_rows);
+        tester::sort_rows(&mut rows);
+    }
+
     let best = rows
         .iter()
-        .find(|r| r.best_candidate())
-        .cloned()
-        .filter(|r| r.passed() > 0);
+        .find(|r| r.best_candidate() && r.passed() > 0)
+        .cloned();
     let best_file = best.as_ref().and_then(|best| {
         plan.iter()
             .find(|c| c.name == best.strategy_name)
@@ -635,6 +823,33 @@ pub fn run_search(
         best_file,
         candidates,
     })
+}
+
+/// Объединить первый и проверочный прогоны: по каждой цели оставляем худший
+/// результат (минимум прошедших), чтобы отсеять случайные удачные прогоны.
+fn merge_stability(rows: &mut [StrategyTestRow], deep: &[StrategyTestRow]) {
+    for row in rows.iter_mut() {
+        let Some(check) = deep
+            .iter()
+            .find(|r| r.strategy_name.eq_ignore_ascii_case(&row.strategy_name))
+        else {
+            continue;
+        };
+        for group in row.groups.iter_mut() {
+            if let Some(other) = check
+                .groups
+                .iter()
+                .find(|g| g.group.eq_ignore_ascii_case(&group.group))
+            {
+                group.passed = group.passed.min(other.passed);
+                group.total = group.total.max(other.total);
+                group.ms = group.ms.max(other.ms);
+            }
+        }
+        if !check.error.is_empty() {
+            row.error = check.error.clone();
+        }
+    }
 }
 
 /// Сохранить лучший вариант в корень zapret как обычную стратегию.
@@ -653,6 +868,102 @@ pub fn save_best(install: &ZapretInstall, file: &Path) -> Result<PathBuf, String
     }
     std::fs::copy(file, &target).map_err(|e| e.to_string())?;
     Ok(target)
+}
+
+fn sanitize_strategy_name(name: &str) -> Result<String, String> {
+    let mut name = name.trim();
+    if name.to_lowercase().ends_with(".bat") {
+        name = &name[..name.len() - 4];
+    }
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = cleaned
+        .trim_matches(|c| c == ' ' || c == '.')
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("Введите название стратегии.".to_string());
+    }
+    if cleaned.chars().count() > 60 {
+        return Err("Название слишком длинное (максимум 60 символов).".to_string());
+    }
+    let reserved = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+        "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if reserved.iter().any(|r| cleaned.eq_ignore_ascii_case(r)) {
+        return Err("Это имя зарезервировано Windows — выберите другое.".to_string());
+    }
+    Ok(cleaned)
+}
+
+/// Сохранённые пользователем стратегии (имена из `manager.ini`).
+pub fn saved_names(ini: &Ini) -> Vec<String> {
+    ini.get("SavedStrategies", "")
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Сохранить автоподобранную стратегию под именем пользователя.
+pub fn save_named(
+    install: &ZapretInstall,
+    ini: &mut Ini,
+    file: &Path,
+    name: &str,
+) -> Result<(String, PathBuf), String> {
+    if !file.is_file() {
+        return Err("Файл автоподобранной стратегии не найден.".to_string());
+    }
+    let name = sanitize_strategy_name(name)?;
+    let target = Path::new(&install.root).join(format!("{}.bat", name));
+    if target.exists() {
+        return Err(format!("Стратегия «{}» уже существует.", name));
+    }
+    std::fs::copy(file, &target).map_err(|e| e.to_string())?;
+    let mut names = saved_names(ini);
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        names.push(name.clone());
+    }
+    ini.set("SavedStrategies", &names.join("|"));
+    let _ = ini.save();
+    log::ok(format!("Стратегия сохранена: {}", target.to_string_lossy()));
+    Ok((name, target))
+}
+
+/// Удалить только стратегию, сохранённую через `save_named`.
+pub fn delete_named(install: &ZapretInstall, ini: &mut Ini, name: &str) -> Result<String, String> {
+    let mut names = saved_names(ini);
+    let Some(index) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) else {
+        return Err("Эта стратегия не отмечена как сохранённая пользователем.".to_string());
+    };
+    let actual = names.remove(index);
+    let path = Path::new(&install.root).join(format!("{}.bat", actual));
+    if path.is_file() {
+        std::fs::remove_file(&path).map_err(|e| {
+            format!(
+                "Не удалось удалить {}: {}",
+                path.to_string_lossy(),
+                e
+            )
+        })?;
+    }
+    ini.set("SavedStrategies", &names.join("|"));
+    let _ = ini.save();
+    Ok(format!("Стратегия «{}» удалена.", actual))
 }
 
 #[derive(Debug, Clone)]
@@ -796,6 +1107,32 @@ pub fn apply_and_verify(
 mod tests {
     use super::*;
     use super::super::install::StrategyDef;
+
+    #[test]
+    fn named_strategy_can_be_saved_and_deleted() {
+        let root = std::env::temp_dir().join(format!(
+            "zapret-named-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.bat");
+        std::fs::write(&source, "@echo off\r\n").unwrap();
+        let mut ini = Ini::load(&root.join("manager.ini"));
+        let install = ZapretInstall {
+            root: root.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let (name, path) =
+            save_named(&install, &mut ini, &source, "Моя; стратегия").unwrap();
+        assert_eq!(name, "Моя; стратегия");
+        assert!(path.is_file());
+        assert!(saved_names(&ini).iter().any(|n| n == &name));
+        delete_named(&install, &mut ini, &name).unwrap();
+        assert!(!path.exists());
+        assert!(saved_names(&ini).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn plan_generates_parseable_variants() {

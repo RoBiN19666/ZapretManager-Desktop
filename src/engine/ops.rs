@@ -14,6 +14,7 @@ use super::gamefilter::GameFilterState;
 use super::install::{StrategyDef, ZapretInstall};
 use super::log;
 use super::process::{self, ProcResult};
+use super::secure;
 use super::service;
 use super::sys;
 use super::textfile;
@@ -325,6 +326,28 @@ impl ZapretOps {
             log::warn(&res.message);
             return res;
         }
+        // Для ручного запуска (в отличие от службы и автозапуска) не блокируем
+        // работу из пользовательской папки: это ломало бы портативный режим.
+        // Но сетевые/съёмные/reparse-пути и %TEMP% запрещены, а небезопасный
+        // ACL — повод для предупреждения.
+        let mut safety_warning: Option<String> = None;
+        if let Err(reason) = secure::check_zapret_location(Path::new(&self.install.root)) {
+            res.message = format!("Запуск от имени администратора запрещён: {}", reason);
+            log::warn(&res.message);
+            return res;
+        }
+        if let Err(reason) = secure::check_zapret_root(Path::new(&self.install.root)) {
+            log::warn(format!(
+                "Ручной запуск из незащищённой папки: {}. Для службы и автозапуска \
+                 эта папка непригодна.",
+                reason
+            ));
+            safety_warning = Some(
+                "Внимание: папка zapret доступна на запись обычному пользователю. \
+                 Ручной запуск разрешён, но службу и автозапуск из неё поставить нельзя."
+                    .to_string(),
+            );
+        }
         self.install.ensure_user_lists();
         let snap = service::query("zapret");
         if snap.installed && snap.status == "работает" {
@@ -442,6 +465,10 @@ impl ZapretOps {
         res.message = format!("Стратегия «{}» запущена (PID {}).", strategy.name, pid);
         if tcp_was_off {
             res.message.push_str(" TCP timestamps были выключены и включены (системная настройка).");
+        }
+        if let Some(warning) = safety_warning {
+            res.message.push('\n');
+            res.message.push_str(&warning);
         }
         log::ok(&res.message);
         self.label_services();
@@ -613,12 +640,14 @@ impl ZapretOps {
         if !self.install.winws_exe().is_file() {
             return Err("Файл bin\\winws.exe не найден.".to_string());
         }
-        // Служба запускается от LocalSystem: exe из временной папки — не наш случай.
-        if super::paths::is_temp_path(&self.install.winws_exe()) {
-            return Err(
-                "winws.exe лежит во временной папке — устанавливать службу из неё запрещено."
-                    .to_string(),
-            );
+        // Служба запускается от LocalSystem: exe из временной папки или из
+        // каталога, доступного на запись обычному пользователю, — не наш случай.
+        // Проверяем владельца и DACL всей цепочки: корень, bin, lists и файлы.
+        if let Err(reason) = secure::check_zapret_root(Path::new(&self.install.root)) {
+            return Err(format!(
+                "Установка службы из этой папки запрещена: {}",
+                reason
+            ));
         }
         self.install.ensure_user_lists();
         let gf = GameFilterState::load(&self.install.root);
@@ -1203,6 +1232,52 @@ pub fn wait_service_gone(name: &str, timeout: Duration) -> bool {
 // Уборка
 // ----------------------------------------------------------------------
 
+/// Папка, из которой установлена служба `zapret`, если она небезопасна.
+pub fn unsafe_service_root() -> Option<String> {
+    if !sys::is_admin() {
+        return None;
+    }
+    let snap = service::query("zapret");
+    if !snap.installed {
+        return None;
+    }
+    let root = ZapretInstall::service_root_from_registry()?;
+    if secure::check_zapret_root(Path::new(&root)).is_ok() {
+        return None;
+    }
+    Some(root)
+}
+
+/// Удалить службу `zapret`, если она запускается из незащищённого каталога.
+///
+/// Старые версии разрешали ставить службу из `C:\Zapret`, `Downloads` и т.п.
+/// Такая служба остаётся опасной даже после обновления менеджера: файлы можно
+/// подменить до следующей загрузки. Поэтому при первом запуске новой версии
+/// с правами администратора её нужно убрать.
+pub fn remove_unsafe_service() -> Option<String> {
+    let root = unsafe_service_root()?;
+    let _ = service::stop("zapret");
+    let _ = wait_service("zapret", "остановлена", Duration::from_secs(15));
+    let _ = service::delete("zapret");
+    let gone = wait_service_gone("zapret", Duration::from_secs(10));
+    let message = if gone {
+        format!(
+            "Служба zapret запускалась из незащищённой папки {} и удалена. {}",
+            root,
+            secure::HINT
+        )
+    } else {
+        format!(
+            "Служба zapret запускается из незащищённой папки {}, но удалить её не удалось. \
+             Удалите службу вручную. {}",
+            root,
+            secure::HINT
+        )
+    };
+    log::warn(&message);
+    Some(message)
+}
+
 /// Папки вида "<zapret>_backup_<тег>_<дата>" рядом с установкой, от новых к старым.
 pub fn backups(install_root: &str) -> Vec<PathBuf> {
     let mut list = Vec::new();
@@ -1278,8 +1353,13 @@ pub fn clean_temp(days: u32) -> u64 {
         .checked_sub(Duration::from_secs(days.max(1) as u64 * 86400))
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     let temp = std::env::temp_dir();
-    for name in ["ZapretManagerUpdate", "ZapretManager"] {
+    for name in ["ZapretManagerUpdate", "ZapretManager", "updates"] {
         let dir = temp.join(name);
+        freed += clean_temp_dir(&dir, limit);
+    }
+    // Защищённый staging обновлений живёт в Program Files; старые прогоны
+    // (незавершённые скачивания) тоже нужно убирать.
+    if let Ok(dir) = secure::staging_root() {
         freed += clean_temp_dir(&dir, limit);
     }
     freed
