@@ -231,6 +231,8 @@ jobs:
           }
           $hash = (Get-FileHash -LiteralPath dist/ZapretManager.exe -Algorithm SHA256).Hash.ToLower()
           $body = @()
+          $body += '**Code signing policy:** [README.md](https://github.com/RoBiN19666/ZapretManager-Desktop/blob/main/README.md#code-signing-policy)'
+          $body += ''
           $body += $notes
           $body += ''
           $body += '---'

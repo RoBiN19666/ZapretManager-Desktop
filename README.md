@@ -220,19 +220,26 @@ WinDivert).
 восстановите файл из карантина и отправьте ложное срабатывание в Microsoft.
 Подробнее: [SECURITY.md](SECURITY.md).
 
-## Подпись кода
+## Code signing policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
 [SignPath Foundation](https://signpath.org/).
+
+- **Authors / committers:** [RoBiN19666](https://github.com/RoBiN19666) (owner).
+- **Reviewers:** [RoBiN19666](https://github.com/RoBiN19666); changes from outside
+  contributors require review by the owner.
+- **Approvers:** [RoBiN19666](https://github.com/RoBiN19666); each signing request
+  is approved manually.
+
+This program will not transfer any information to other networked systems unless
+specifically requested by the user or the person installing or operating it.
 
 Релизы собираются в GitHub Actions и подписываются Authenticode, когда в
 репозитории заданы секреты подписи; до этого выходят неподписанными. Чтобы
 закрепить издателя, при сборке задаётся `ZAPRET_SIGNER_SHA256` (SHA-256
 сертификата, не файла); тогда самообновление принимает только подпись этого
-сертификата. Роли:
-коммиты, ревью и утверждение подписи — владелец репозитория. Телеметрии нет,
-сеть используется только для обновлений и проверок по действию пользователя.
-Подробнее: [SECURITY.md](SECURITY.md).
+сертификата. Телеметрии нет, сеть используется только для обновлений и проверок
+по действию пользователя. Подробнее: [SECURITY.md](SECURITY.md).
 
 ## Благодарности
 
