@@ -3,6 +3,7 @@
 use eframe::egui::{self, RichText, Ui};
 
 use crate::engine::log::LogLevel;
+use crate::engine::ops::ZapretOps;
 use crate::engine::update::{self, UpdateOptions};
 use crate::engine::{log, ops};
 
@@ -89,6 +90,7 @@ impl App {
         let mut check_all = false;
         let mut update_all = false;
         let mut switch_to: Option<String> = None;
+        let mut rename_copy: Option<(String, String)> = None;
         let mut clean_backups = false;
 
         w::card(ui, &p, "Установленные версии", |ui| {
@@ -199,6 +201,23 @@ impl App {
                     {
                         switch_to = Some(copy.root.clone());
                     }
+                    // Имя папки не совпадает с версией — предлагаем привести к виду
+                    // `zapret-discord-youtube-<версия>`, чтобы копии различались.
+                    let target = crate::engine::install::versioned_folder_name(&copy.version);
+                    let current_name = std::path::Path::new(&copy.root)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if let Some(target) = target {
+                        if !current_name.eq_ignore_ascii_case(&target)
+                            && current_name.to_lowercase().starts_with("zapret-discord-youtube")
+                            && ui
+                                .add_enabled(!busy, egui::Button::new("Переименовать"))
+                                .clicked()
+                        {
+                            rename_copy = Some((copy.root.clone(), copy.version.clone()));
+                        }
+                    }
                 });
             }
             let backup_count = ops::backups(&self.install.root).len();
@@ -293,6 +312,135 @@ impl App {
             });
             self.pages.update.copies_at = None;
         }
+        if let Some((root, version)) = rename_copy {
+            self.rename_zapret_folder(root, version);
+        }
+    }
+
+    /// Привести имя папки к `zapret-discord-youtube-<версия>`.
+    pub(crate) fn rename_zapret_folder(&mut self, root: String, version: String) {
+        let Some(target) = crate::engine::install::versioned_folder_name(&version) else {
+            self.notify(
+                "Версия не определена — переименовывать некуда.",
+                LogLevel::Warn,
+            );
+            return;
+        };
+        let current_name = std::path::Path::new(&root)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if current_name.eq_ignore_ascii_case(&target) {
+            self.notify("Имя папки уже соответствует версии.", LogLevel::Info);
+            return;
+        }
+        let snap = crate::engine::service::query("zapret");
+        let service_here = snap.installed
+            && crate::engine::install::ZapretInstall::service_root_from_registry()
+                .map(|r| r.eq_ignore_ascii_case(&root))
+                .unwrap_or(false);
+        let strategy = snap.strategy.clone();
+        let is_current = root.eq_ignore_ascii_case(&self.install.root);
+        let mut body = format!(
+            "Папка «{}» будет переименована в «{}».",
+            current_name, target
+        );
+        if service_here {
+            body.push_str(" Служба zapret будет на время остановлена и переустановлена с новым путём.");
+        }
+        body.push_str("\n\nПуть в настройках обновится автоматически.");
+        let action = move |app: &mut App| {
+            app.start_rename_zapret_folder(root, version, service_here, strategy);
+        };
+        if is_current {
+            self.confirm("Переименовать папку zapret?", &body, "Переименовать", false, action);
+        } else {
+            action(self);
+        }
+    }
+
+    /// После обновления привести имя папки к установленной версии.
+    ///
+    /// Папка обновляется на месте, поэтому без переименования она остаётся
+    /// `...-1.10.4` даже с zapret 2.0.0 внутри. Если переименование невозможно
+    /// (менеджер внутри папки, имя занято), просто предупреждаем.
+    pub(crate) fn auto_rename_after_update(&mut self) {
+        if !self.install.is_valid() || self.install.version.is_empty() {
+            return;
+        }
+        let Some(target) = crate::engine::install::versioned_folder_name(&self.install.version)
+        else {
+            return;
+        };
+        let current_name = std::path::Path::new(&self.install.root)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if current_name.eq_ignore_ascii_case(&target) {
+            return;
+        }
+        let snap = crate::engine::service::query("zapret");
+        let service_here = snap.installed
+            && crate::engine::install::ZapretInstall::service_root_from_registry()
+                .map(|r| r.eq_ignore_ascii_case(&self.install.root))
+                .unwrap_or(false);
+        self.start_rename_zapret_folder(
+            self.install.root.clone(),
+            self.install.version.clone(),
+            service_here,
+            snap.strategy.clone(),
+        );
+    }
+
+    /// Фоновая часть переименования: остановить службу/bypass, переименовать,
+    /// при необходимости переустановить службу и переключить Root.
+    fn start_rename_zapret_folder(
+        &mut self,
+        root: String,
+        version: String,
+        service_here: bool,
+        strategy: String,
+    ) {
+        self.spawn_bg(move |tx| {
+            let ops = ZapretOps::new(crate::engine::install::ZapretInstall::new(&root));
+            if service_here {
+                let _ = crate::engine::service::stop("zapret");
+                let _ = ops::wait_service("zapret", "остановлена", std::time::Duration::from_secs(15));
+            }
+            ops.kill_winws();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            match crate::engine::install::rename_to_version(&root, &version) {
+                Ok(new_root) => {
+                    let mut message = format!("Папка zapret переименована: {}", new_root);
+                    if service_here {
+                        let install = crate::engine::install::ZapretInstall::new(&new_root);
+                        let ops2 = ZapretOps::new(install.clone());
+                        let target = install
+                            .find_strategy(&strategy)
+                            .cloned()
+                            .or_else(|| install.default_strategy().cloned());
+                        match target.map(|s| ops2.install_service(&s)) {
+                            Some(Ok(text)) => message.push_str(&format!(" {}", text)),
+                            Some(Err(e)) => message.push_str(&format!(
+                                " Служба не переустановлена: {}",
+                                e
+                            )),
+                            None => message.push_str(
+                                " Служба не переустановлена: стратегии не найдены.",
+                            ),
+                        }
+                    }
+                    let _ = tx.send(crate::ui::app::Msg::RootChanged(new_root));
+                    let _ = tx.send(crate::ui::app::Msg::Notify(message, LogLevel::Ok));
+                }
+                Err(e) => {
+                    let _ = tx.send(crate::ui::app::Msg::Notify(
+                        format!("Переименование не выполнено: {}", e),
+                        LogLevel::Warn,
+                    ));
+                }
+            }
+        });
     }
 
     /// Переключить менеджер на другую уже установленную копию zapret.

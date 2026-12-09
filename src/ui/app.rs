@@ -189,6 +189,8 @@ pub enum Msg {
     SelfApplyDone(Result<String, String>),
     Releases(Result<Vec<Release>, String>),
     Installed(Box<ZapretInstall>),
+    /// Текущая папка zapret переименована (и, если нужно, служба переустановлена).
+    RootChanged(String),
     /// Удаление zapret/Discord-кэша/данных закончилось (выполнялось в фоне).
     Uninstalled(Result<String, String>),
     /// Завершить приложение (после разрушительного действия).
@@ -1784,6 +1786,17 @@ impl App {
                         self.notify(message, LogLevel::Ok);
                     }
                 }
+                Msg::RootChanged(root) => {
+                    if !root.is_empty() {
+                        self.install = ZapretInstall::new(&root);
+                        self.ops = ZapretOps::new(self.install.clone());
+                        self.ini.set("Root", &self.install.root);
+                        let _ = self.ini.save();
+                        self.update_state = None;
+                        self.pages.update.copies_at = None;
+                        self.refresh_state(true);
+                    }
+                }
                 Msg::Uninstalled(result) => {
                     match result {
                         Ok(message) => {
@@ -1843,6 +1856,13 @@ impl App {
                             }
                             self.update_notice_open = false;
                             self.pages.update.copies_at = None;
+                            // Имя папки приводим к установленной версии, чтобы
+                            // несколько копий различались. При обновлении самого
+                            // менеджера приложение всё равно перезапустится —
+                            // тогда оставляем переименование до следующего раза.
+                            if !self.pages.update.all_self {
+                                self.auto_rename_after_update();
+                            }
                         }
                         Err(e) => {
                             self.notify(format!("Ошибка обновления: {}", e), LogLevel::Error);

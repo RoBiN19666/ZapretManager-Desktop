@@ -608,6 +608,77 @@ pub fn installed_copies(current_root: &str) -> Vec<InstalledCopy> {
     copies
 }
 
+/// Имя папки для версии: `zapret-discord-youtube-<версия>`.
+pub fn versioned_folder_name(version: &str) -> Option<String> {
+    let version = version.trim();
+    if version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return None;
+    }
+    Some(format!("zapret-discord-youtube-{}", version))
+}
+
+/// Переименовать папку установки под текущую версию.
+///
+/// Возвращает новый корень. Ничего не делает, если имя уже совпадает.
+/// Отказывается, когда переименование небезопасно: менеджер лежит внутри
+/// папки, целевое имя занято или путь — корень диска.
+pub fn rename_to_version(root: &str, version: &str) -> Result<String, String> {
+    let root = paths::normalize_root(root);
+    let path = Path::new(&root);
+    if root.is_empty() || path.parent().is_none() {
+        return Err("Нельзя переименовать корень диска.".to_string());
+    }
+    let Some(target_name) = versioned_folder_name(version) else {
+        return Err("Версия не определена — переименовывать некуда.".to_string());
+    };
+    let current_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if current_name.eq_ignore_ascii_case(&target_name) {
+        return Ok(root);
+    }
+    // Чужие папки (пользовательские имена) не трогаем: переименовываем только
+    // стандартные `zapret-discord-youtube*`.
+    if !current_name.to_lowercase().starts_with("zapret-discord-youtube") {
+        return Err(format!(
+            "Папка «{}» названа не по шаблону zapret-discord-youtube — не переименовываю.",
+            current_name
+        ));
+    }
+    // Менеджер внутри папки zapret: переименование сломает путь к запущенному exe.
+    let exe = super::paths::exe_path();
+    if exe.starts_with(path) {
+        return Err(
+            "ZapretManager.exe лежит внутри папки zapret — переименование невозможно. \
+             Перенесите менеджер в отдельную папку."
+                .to_string(),
+        );
+    }
+    let target = path
+        .parent()
+        .map(|p| p.join(&target_name))
+        .ok_or_else(|| "Не удалось определить папку назначения.".to_string())?;
+    if target.exists() {
+        return Err(format!(
+            "Папка «{}» уже существует — оставлено прежнее имя.",
+            target_name
+        ));
+    }
+    std::fs::rename(path, &target)
+        .map_err(|e| format!("Не удалось переименовать папку: {}", e))?;
+    let new_root = paths::normalize_root(&target.to_string_lossy());
+    log::info(format!(
+        "Папка zapret переименована: {} → {}",
+        root, new_root
+    ));
+    Ok(new_root)
+}
+
 /// Версия из имени папки: `...\zapret-discord-youtube-2.0.0-rc` → `2.0.0-rc`.
 fn version_from_folder(root: &str) -> Option<String> {
     let lower = root.to_lowercase();
@@ -827,6 +898,44 @@ mod tests {
         assert_eq!(ours[1].version, "1.10.4");
         assert!(ours.iter().any(|c| c.root.eq_ignore_ascii_case(&current.root)));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn renames_folder_to_version() {
+        let base = std::env::temp_dir().join(format!("zapret-rename-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let old = base.join("zapret-discord-youtube-1.10.4");
+        std::fs::create_dir_all(old.join("bin")).unwrap();
+        std::fs::write(old.join("service.bat"), "set \"LOCAL_VERSION=2.0.0\"\r\n").unwrap();
+        std::fs::write(old.join("bin").join("winws2.exe"), b"MZ").unwrap();
+
+        let new_root = rename_to_version(&old.to_string_lossy(), "2.0.0").expect("rename");
+        assert!(new_root.ends_with("zapret-discord-youtube-2.0.0"));
+        assert!(Path::new(&new_root).is_dir());
+        assert!(!old.exists());
+        // Повторный вызов — уже правильное имя, ничего не делает.
+        assert_eq!(
+            rename_to_version(&new_root, "2.0.0").unwrap(),
+            new_root
+        );
+
+        // Занятое имя — отказ, папка остаётся.
+        let other = base.join("zapret-discord-youtube-1.9.9");
+        std::fs::create_dir_all(&other).unwrap();
+        let err = rename_to_version(&other.to_string_lossy(), "2.0.0").expect_err("занято");
+        assert!(err.contains("уже существует"), "{}", err);
+        assert!(other.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn versioned_folder_name_rejects_garbage() {
+        assert_eq!(
+            versioned_folder_name("2.0.0").as_deref(),
+            Some("zapret-discord-youtube-2.0.0")
+        );
+        assert_eq!(versioned_folder_name(""), None);
+        assert_eq!(versioned_folder_name(r"..\evil"), None);
     }
 
     #[test]
