@@ -31,10 +31,8 @@ impl StrategyKind {
 
 /// Ядро zapret: 1.x (`winws.exe` + `--dpi-desync`) или 2.x (`winws2.exe` + Lua-правила).
 ///
-/// Менеджер умеет управлять только 1.x. Второе ядро — это фактически другой
-/// продукт: другой exe, другой синтаксис стратегий, другой каталог `lua\`.
-/// Поэтому установку 2.x нужно распознавать отдельно, а не считать «сломанной»,
-/// и никогда не предлагать её как обновление.
+/// Это разные продукты: другой exe, другой синтаксис стратегий (`--new`/`--filter-*`/
+/// `--lua-desync`), каталог `lua\` и режим `YouTube WS`. Менеджер поддерживает оба.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Core {
     #[default]
@@ -50,6 +48,18 @@ impl Core {
         }
     }
 
+    /// Имя исполняемого файла ядра.
+    pub fn exe_name(self) -> &'static str {
+        match self {
+            Core::V1 => "winws.exe",
+            Core::V2 => "winws2.exe",
+        }
+    }
+
+    pub fn is_v2(self) -> bool {
+        self == Core::V2
+    }
+
     /// Ядро по номеру версии: 2.x — это zapret2, всё остальное (и неизвестное) — 1.x.
     pub fn from_version(version: &str) -> Core {
         match crate::util::parse_version(version)
@@ -63,9 +73,9 @@ impl Core {
         }
     }
 
-    /// Поддерживает ли менеджер это ядро.
+    /// Поддерживает ли менеджер это ядро. Сейчас — оба.
     pub fn is_supported(self) -> bool {
-        matches!(self, Core::V1)
+        matches!(self, Core::V1 | Core::V2)
     }
 }
 
@@ -92,7 +102,7 @@ pub struct ZapretInstall {
     pub version: String,
     pub version_source: String,
     pub strategies: Vec<StrategyDef>,
-    /// Ядро установки: 1.x (поддерживается) или 2.x (менеджер его не ведёт).
+    /// Ядро установки: 1.x (winws.exe) или 2.x (winws2.exe).
     pub core: Core,
 }
 
@@ -119,9 +129,16 @@ impl ZapretInstall {
         Path::new(&self.root).join("service.bat")
     }
     pub fn winws_exe(&self) -> PathBuf {
-        self.bin_dir().join("winws.exe")
+        self.bin_dir().join(self.core.exe_name())
     }
-    /// Движок zapret2 (2.x). Менеджер его не запускает, но обязан узнавать.
+    /// Имя исполняемого файла ядра установки (для интерфейса и сообщений).
+    pub fn winws_name(&self) -> &'static str {
+        self.core.exe_name()
+    }
+    pub fn is_v2(&self) -> bool {
+        self.core.is_v2()
+    }
+    /// Движок zapret2 (2.x): нужен для проверок и сообщений.
     pub fn winws2_exe(&self) -> PathBuf {
         self.bin_dir().join("winws2.exe")
     }
@@ -130,6 +147,10 @@ impl ZapretInstall {
     }
     pub fn game_filter_file(&self) -> PathBuf {
         self.utils_dir().join("game_filter.enabled")
+    }
+    /// Режим YouTube WS из zapret 2.x.
+    pub fn youtube_ws_file(&self) -> PathBuf {
+        self.utils_dir().join("youtube_ws.enabled")
     }
     pub fn check_updates_file(&self) -> PathBuf {
         self.utils_dir().join("check_updates.enabled")
@@ -141,15 +162,14 @@ impl ZapretInstall {
         self.lists_dir().join("ipset-all.txt.backup")
     }
 
-    /// Установка распознана — любой поддерживаемый ядер.
-    ///
-    /// Для 2.x возвращает `true`: папка настоящая, просто менеджер её не ведёт.
-    /// Проверяйте [`ZapretInstall::is_supported`] там, где нужен запуск.
+    /// Установка распознана: есть `service.bat` и исполняемый файл её ядра.
     pub fn is_valid(&self) -> bool {
-        !self.root.is_empty() && self.service_bat().is_file() && Self::looks_valid(Path::new(&self.root))
+        !self.root.is_empty()
+            && self.service_bat().is_file()
+            && self.winws_exe().is_file()
     }
 
-    /// Менеджер умеет управлять этой установкой (ядро 1.x).
+    /// Менеджер умеет управлять этой установкой (ядро 1.x или 2.x).
     pub fn is_supported(&self) -> bool {
         self.is_valid() && self.core.is_supported()
     }
@@ -158,31 +178,27 @@ impl ZapretInstall {
         self.is_valid() && self.core == Core::V2
     }
 
-    /// Почему установка не поддерживается (для интерфейса и журнала).
-    pub fn unsupported_note(&self) -> Option<String> {
-        if !self.is_zapret2() {
-            return None;
-        }
-        Some(format!(
-            "В папке {} лежит {} (bin\\winws2.exe, правила Lua). Это другое ядро — менеджер работает только с zapret 1.x и не запускает его стратегии. Обновления на 2.x не предлагаются.",
-            self.root,
-            if self.version.is_empty() {
-                "zapret 2.x".to_string()
-            } else {
-                format!("zapret {}", self.version)
-            }
-        ))
-    }
-
     pub fn looks_valid(dir: &Path) -> bool {
         dir.join("service.bat").is_file()
             && (dir.join("bin").join("winws.exe").is_file()
                 || dir.join("bin").join("winws2.exe").is_file())
     }
 
-    /// Ядро по содержимому папки: winws.exe → 1.x, winws2.exe → 2.x.
+    /// Ядро по содержимому `service.bat`, затем по файлам.
+    ///
+    /// `service.bat` авторитетнее: после обновления 1.x → 2.x в `bin` может
+    /// остаться старый `winws.exe`, и по файлам ядро определилось бы неверно.
     fn detect_core(&self) -> Core {
-        if self.winws_exe().is_file() {
+        let text = super::textfile::read(&self.service_bat()).to_lowercase();
+        if text.contains("winws2.exe") {
+            return Core::V2;
+        }
+        if text.contains("winws.exe") {
+            return Core::V1;
+        }
+        if self.winws2_exe().is_file() && !self.bin_dir().join("winws.exe").is_file() {
+            Core::V2
+        } else if self.bin_dir().join("winws.exe").is_file() {
             Core::V1
         } else if self.winws2_exe().is_file() {
             Core::V2
@@ -305,16 +321,15 @@ impl ZapretInstall {
         candidates.push(r"C:\zapret".to_string());
         candidates.push(r"C:\Zapret".to_string());
 
-        // Сначала — только 1.x: если рядом лежат обе версии, нельзя «терять»
-        // рабочую установку из-за найденной папки zapret 2.x.
+        // Если рядом лежат обе версии, сначала берём 1.x: это чаще уже рабочая
+        // установка, а папку 2.x пользователь мог только распаковать.
         for candidate in &candidates {
             let path = Path::new(candidate);
             if Self::looks_valid(path) && !Self::looks_like_v2(path) {
                 return ZapretInstall::new(candidate);
             }
         }
-        // 1.x нет — берём любую распознанную установку (2.x), чтобы показать
-        // объяснение вместо «папка не найдена».
+        // 1.x нет — берём любую распознанную установку (2.x).
         for candidate in &candidates {
             if Self::looks_valid(Path::new(candidate)) {
                 return ZapretInstall::new(candidate);
@@ -353,10 +368,6 @@ impl ZapretInstall {
                     }
                 }
             }
-            // Стратегии 2.x — не «bat-команды winws.exe», а Lua-профили для
-            // winws2.exe: разбирать их старым парсером нельзя. Оставляем список
-            // пустым, чтобы интерфейс не предлагал запуск.
-            return;
         }
         let entries = match std::fs::read_dir(&self.root) {
             Ok(e) => e,
@@ -623,7 +634,7 @@ mod tests {
         assert_eq!(Core::from_version(""), Core::V1);
         assert_eq!(Core::from_version("?"), Core::V1);
         assert!(Core::V1.is_supported());
-        assert!(!Core::V2.is_supported());
+        assert!(Core::V2.is_supported());
     }
 
     #[test]
@@ -636,20 +647,37 @@ mod tests {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::create_dir_all(root.join("lists")).unwrap();
         std::fs::create_dir_all(root.join("lua")).unwrap();
-        std::fs::write(root.join("service.bat"), "set \"LOCAL_VERSION=2.0.0-rc\"\r\n").unwrap();
+        std::fs::write(
+            root.join("service.bat"),
+            "set \"LOCAL_VERSION=2.0.0\"\r\nsc create zapret binPath= \"%BIN_PATH%winws2.exe\"\r\n",
+        )
+        .unwrap();
         std::fs::write(root.join("bin").join("winws2.exe"), b"MZ").unwrap();
         std::fs::write(root.join("general.bat"), "@echo off\r\n").unwrap();
 
         let install = ZapretInstall::new(&root.to_string_lossy());
         assert!(install.is_valid(), "папка zapret2 должна распознаваться");
         assert!(install.is_zapret2());
-        assert!(!install.is_supported());
+        assert!(install.is_supported());
         assert_eq!(install.core, Core::V2);
-        assert!(install.strategies.is_empty(), "стратегии 2.x не разбираются");
-        assert!(install.unsupported_note().is_some());
+        assert_eq!(install.winws_name(), "winws2.exe");
+        assert!(install.winws_exe().ends_with("winws2.exe"));
+        assert_eq!(install.strategies.len(), 1, "стратегии 2.x разбираются");
 
-        // Тот же каталог, но с winws.exe — обычный zapret 1.x.
+        // После обновления 1.x → 2.x в bin может остаться старый winws.exe:
+        // ядро обязано определяться по service.bat, а не по файлам.
         std::fs::write(root.join("bin").join("winws.exe"), b"MZ").unwrap();
+        let both = ZapretInstall::new(&root.to_string_lossy());
+        assert_eq!(both.core, Core::V2);
+        assert!(both.is_supported());
+
+        // Откат на 1.x: service.bat снова про winws.exe — ядро 1.x, даже если
+        // winws2.exe остался лежать рядом.
+        std::fs::write(
+            root.join("service.bat"),
+            "set \"LOCAL_VERSION=1.10.4\"\r\nsc create zapret binPath= \"%BIN_PATH%winws.exe\"\r\n",
+        )
+        .unwrap();
         let v1 = ZapretInstall::new(&root.to_string_lossy());
         assert!(v1.is_supported());
         assert_eq!(v1.core, Core::V1);

@@ -32,5 +32,6 @@ pub mod textfile;
 pub mod uninstall;
 pub mod update;
 pub mod winverify;
+pub mod youtube_ws;
 
 pub use log::{LogLevel, LogLine};

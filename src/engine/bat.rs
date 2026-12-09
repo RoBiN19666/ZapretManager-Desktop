@@ -1,12 +1,14 @@
-//! Разбор .bat-файла стратегии в аргументы командной строки winws.exe.
+//! Разбор .bat-файла стратегии в аргументы командной строки ядра
+//! (`winws.exe` для zapret 1.x или `winws2.exe` для zapret 2.x).
 
 use std::path::Path;
 
 use super::gamefilter::GameFilterState;
 use super::install::{StrategyDef, ZapretInstall};
 use super::textfile;
+use super::youtube_ws::YoutubeWsState;
 
-/// Аргументы запуска winws.exe, собранные из .bat-файла.
+/// Аргументы запуска ядра, собранные из .bat-файла.
 pub fn get_argv(
     inst: &ZapretInstall,
     strategy: &StrategyDef,
@@ -22,6 +24,12 @@ pub fn get_argv(
         ("GameFilterUDP".to_string(), gf.udp_token()),
         ("GameFilter".to_string(), gf.filter_token()),
     ];
+    // В zapret 2.x стратегии подставляют %YoutubeWSOptions% и %YoutubeWSProfile%.
+    if inst.is_v2() {
+        let ws = YoutubeWsState::load(&inst.root);
+        vars.push(("YoutubeWSOptions".to_string(), ws.options(&inst.root)));
+        vars.push(("YoutubeWSProfile".to_string(), ws.profile(&inst.root)));
+    }
     let set_var = |vars: &mut Vec<(String, String)>, key: &str, value: &str| {
         if let Some(slot) = vars
             .iter_mut()
@@ -40,38 +48,55 @@ pub fn get_argv(
     }
 
     let mut idx = None;
+    let mut exe_token = "";
     for (i, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim_start();
         let lower = trimmed.to_lowercase();
         if lower.starts_with("::") || lower.starts_with("rem ") || lower.starts_with("@rem ") {
             continue;
         }
-        if lower.contains("winws.exe") {
-            idx = Some(i);
+        for token in ["winws2.exe", "winws.exe"] {
+            if lower.contains(token) {
+                idx = Some(i);
+                exe_token = token;
+                break;
+            }
+        }
+        if idx.is_some() {
             break;
         }
     }
-    let idx = idx.ok_or_else(|| "В файле нет строки запуска winws.exe".to_string())?;
+    let idx = idx.ok_or_else(|| "В файле нет строки запуска winws.exe / winws2.exe".to_string())?;
+    let exe_len = exe_token.len();
 
     let mut cmd = String::new();
-    for i in idx..lines.len() {
-        let mut line = lines[i].trim().to_string();
+    for (i, raw) in lines.iter().enumerate().skip(idx) {
+        let mut line = raw.trim().to_string();
         if i == idx {
             let lower = line.to_lowercase();
-            if let Some(pos) = lower.find("winws.exe") {
-                line = line[pos + "winws.exe".len()..].trim_start().to_string();
+            if let Some(pos) = lower.find(exe_token) {
+                line = line[pos + exe_len..].trim_start().to_string();
                 if let Some(rest) = line.strip_prefix('"') {
-                    line = rest.to_string();
+                    line = rest.trim_start().to_string();
                 }
             }
         }
         let cont = line.ends_with('^');
         if cont {
             line.pop();
+            line = line.trim_end().to_string();
         }
-        cmd.push_str(&line);
-        cmd.push(' ');
+        let filled = !line.trim().is_empty();
+        if filled {
+            cmd.push_str(&line);
+            cmd.push(' ');
+        }
         if !cont {
+            // В стратегиях 2.x строки-аргументы разделены пустыми строками:
+            // пустая строка без «^» — это продолжение команды, а не её конец.
+            if !filled {
+                continue;
+            }
             break;
         }
     }
@@ -94,12 +119,17 @@ pub fn get_argv(
         }
     }
 
-    let argv: Vec<String> = tokenize(&unescape_caret(&cmd))
+    let mut argv: Vec<String> = tokenize(&unescape_caret(&cmd))
         .into_iter()
         .filter(|arg| keep_argument(inst, arg))
         .collect();
     if argv.is_empty() {
         return Err("Не удалось разобрать аргументы стратегии".to_string());
+    }
+    // zapret2 меняет рабочий каталог на папку exe: так относительные пути
+    // из .bat и службы (lua\, lists\) разрешаются одинаково.
+    if inst.is_v2() && !argv.iter().any(|a| a.to_lowercase().starts_with("--chdir")) {
+        argv.insert(0, "--chdir".to_string());
     }
     Ok(argv)
 }
@@ -457,6 +487,114 @@ set \"LISTS=%~dp0lists\\\"\r\
         assert!(argv.iter().any(|a| a.contains("list-general.txt")));
         assert!(argv.iter().any(|a| a.contains("--wf-tcp=80,443")));
         assert!(argv.iter().any(|a| a.contains("--wf-udp=50000-50100")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_real_zapret2_bat() {
+        use super::super::install::{Core, StrategyDef, ZapretInstall};
+        let dir = std::env::temp_dir().join(format!("zapret-bat-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("utils")).unwrap();
+        std::fs::write(
+            dir.join("utils").join("youtube_ws.enabled"),
+            "mode=ws-disorder\r\n",
+        )
+        .unwrap();
+        let file = dir.join("general (ALT14).bat");
+        // Форма настоящего general.bat из 2.0.0: пустые строки внутри переносов.
+        std::fs::write(
+            &file,
+            "@echo off\r\n\
+chcp 65001 > nul\r\n\
+call service.bat status_zapret\r\n\
+set \"BIN=%~dp0bin\\\"\r\n\
+set \"LISTS=%~dp0lists\\\"\r\n\
+set \"LUA=%~dp0lua\\\"\r\n\
+cd /d %BIN%\r\n\
+start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^\r\n\
+\r\n\
+--lua-init=@\"%LUA%blobs.lua\" ^\r\n\
+--lua-init=@\"%LUA%zapret-lib.lua\" ^\r\n\
+\r\n\
+--template=i ^\r\n\
+--ipset-exclude=\"%LISTS%ipset-exclude.txt\" --ipset-exclude=\"%LISTS%ipset-exclude-user.txt\" ^\r\n\
+--new ^\r\n\
+\r\n\
+%YoutubeWSProfile% ^\r\n\
+--name=\"Domain Quic\" ^\r\n\
+--filter-udp=443 ^\r\n\
+--hostlist=\"%LISTS%list-general.txt\" --hostlist=\"%LISTS%list-general-user.txt\" ^\r\n\
+--payload=quic_initial ^\r\n\
+--lua-desync=fake:blob=quic_google:repeats=6\r\n\
+",
+        )
+        .unwrap();
+        let inst = ZapretInstall {
+            root: dir.to_string_lossy().to_string(),
+            core: Core::V2,
+            ..Default::default()
+        };
+        let strategy = StrategyDef {
+            file: file.clone(),
+            name: "general (ALT14)".to_string(),
+            ..Default::default()
+        };
+        let gf = crate::engine::gamefilter::GameFilterState {
+            mode: crate::engine::gamefilter::GameFilterMode::All,
+            tcp_range: "1024-65535".to_string(),
+            udp_range: "1024-65535".to_string(),
+        };
+        let argv = get_argv(&inst, &strategy, &gf).expect("argv");
+
+        assert_eq!(argv[0], "--chdir", "zapret2 должен менять рабочий каталог");
+        assert!(argv.iter().any(|a| a.contains("--wf-tcp-out=80,443,1024-65535")));
+        assert!(argv.iter().any(|a| a.contains("--wf-udp-out=443,1024-65535")));
+        assert!(argv.iter().any(|a| a.contains("--wf-tcp-empty=1")));
+        assert!(argv.iter().any(|a| a.contains("--ipcache-hostname=1")));
+        assert!(argv.iter().any(|a| a.contains("zapret-lib.lua")));
+        assert!(argv.iter().any(|a| a.contains("--name=GooglevideoWS")));
+        assert!(argv
+            .iter()
+            .any(|a| a.contains("--lua-desync=multidisorder:pos=1,midsld-1")));
+        assert!(argv.iter().any(|a| a.contains("--payload=quic_initial")));
+        assert!(argv.iter().any(|a| a.contains("quic_google")));
+        // Никаких нераскрытых %-переменных не осталось.
+        assert!(
+            !argv.iter().any(|a| a.contains('%')),
+            "остались %-переменные: {:?}",
+            argv
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zapret1_has_no_chdir() {
+        use super::super::install::{Core, StrategyDef, ZapretInstall};
+        let dir = std::env::temp_dir().join(format!("zapret-bat-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("general.bat");
+        std::fs::write(
+            &file,
+            "@echo off\r\n\
+set \"BIN=%~dp0bin\\\"\r\n\
+\"%BIN%winws.exe\" --wf-tcp=80,443 --hostlist=\"%~dp0lists\\list-general.txt\"\r\n",
+        )
+        .unwrap();
+        let inst = ZapretInstall {
+            root: dir.to_string_lossy().to_string(),
+            core: Core::V1,
+            ..Default::default()
+        };
+        let strategy = StrategyDef {
+            file,
+            name: "general".to_string(),
+            ..Default::default()
+        };
+        let argv = get_argv(&inst, &strategy, &GameFilterState::default()).expect("argv");
+        assert!(!argv.iter().any(|a| a == "--chdir"));
+        assert!(argv.iter().any(|a| a.contains("--wf-tcp=80,443")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

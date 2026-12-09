@@ -7,6 +7,7 @@ use crate::engine::gamefilter::{GameFilterMode, GameFilterState};
 use crate::engine::log::{self, LogLevel};
 use crate::engine::ops;
 use crate::engine::tgproxy;
+use crate::engine::youtube_ws::{WsMode, YoutubeWsState};
 use crate::engine::{paths, sys};
 
 use crate::ui::app::{App, Page};
@@ -129,6 +130,15 @@ impl App {
                             line.push_str(&format!("   •   работает {}", uptime));
                         }
                         ui.label(RichText::new(line).size(13.0).color(p2.text));
+                        if self.state.winws_foreign {
+                            ui.label(
+                                RichText::new(
+                                    "Процесс запущен из другой папки zapret — менеджер управляет другой установкой.",
+                                )
+                                .size(11.5)
+                                .color(p2.warn),
+                            );
+                        }
                     } else {
                         ui.label(
                             RichText::new(
@@ -144,9 +154,14 @@ impl App {
                         "any" => "любые IP".to_string(),
                         _ => "без фильтра".to_string(),
                     };
+                    let ws = if self.install.is_v2() {
+                        format!("   •   YouTube WS: {}", self.state.ws_mode.label())
+                    } else {
+                        String::new()
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "Служба zapret: {}   •   IPSet: {}   •   Игровой фильтр: {}   •   Автообновление: {}",
+                            "Служба zapret: {}   •   IPSet: {}   •   Игровой фильтр: {}   •   Автообновление: {}{}",
                             if self.state.service_installed {
                                 self.state.service_status.clone()
                             } else {
@@ -154,19 +169,23 @@ impl App {
                             },
                             ipset,
                             gf.mode_text(),
-                            if self.state.check_updates { "вкл." } else { "выкл." }
+                            if self.state.check_updates { "вкл." } else { "выкл." },
+                            ws
                         ))
                         .size(12.0)
                         .color(p2.text_dim),
                     );
+                    ui.label(
+                        RichText::new(format!(
+                            "Ядро: {} ({})",
+                            self.install.core.label(),
+                            self.install.winws_name()
+                        ))
+                        .size(12.0)
+                        .color(p2.text_muted),
+                    );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.install.is_zapret2() {
-                        // Для 2.x кнопки запуска бессмысленны: стратегии не
-                        // разбираются, а службой управляет сам zapret.
-                        w::muted(ui, &p2, "Запуск и остановка — через service.bat zapret 2.x");
-                        return;
-                    }
                     let main_text = if running { "Остановить" } else { "Запустить" };
                     let resp = if running {
                         w::danger(ui, &p2, main_text)
@@ -297,6 +316,39 @@ impl App {
                     ),
                 }
                 self.refresh_state(false);
+            }
+            if self.install.is_v2() {
+                let mut ws_on = self.state.ws_mode.is_on();
+                if w::toggle_row(
+                    ui,
+                    &p2,
+                    "YouTube WS",
+                    "Профиль Googlevideo: загрузка видео (zapret 2.x)",
+                    &mut ws_on,
+                ) {
+                    let st = YoutubeWsState {
+                        mode: if ws_on { WsMode::Disorder } else { WsMode::Disabled },
+                        from_missing_file: false,
+                    };
+                    match st.save(&self.install.root) {
+                        Ok(()) => {
+                            self.notify(
+                                if ws_on {
+                                    "YouTube WS включён (ws-disorder)."
+                                } else {
+                                    "YouTube WS выключен."
+                                },
+                                LogLevel::Ok,
+                            );
+                            self.restart_after_change("YouTube WS обновлён");
+                        }
+                        Err(e) => self.notify(
+                            format!("Не удалось сохранить настройку: {}", e),
+                            LogLevel::Error,
+                        ),
+                    }
+                    self.refresh_state(false);
+                }
             }
             let mut ipset_checked = ipset_on;
             if w::toggle_row(

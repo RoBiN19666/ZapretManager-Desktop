@@ -14,6 +14,28 @@ if (-not $OutDir) { $OutDir = Join-Path $root "dist" }
 $cargo = (Get-Command cargo -ErrorAction SilentlyContinue)
 if (-not $cargo) { throw "cargo не найден. Установите Rust: https://rustup.rs" }
 
+# GNU-тулчейн Rust линкует raw-dylib крейты (windows-sys) через dlltool/as из MinGW,
+# а build.rs встраивает ресурсы через windres. Если их нет в PATH, пробуем типовые
+# папки установки MinGW-w64.
+if (-not (Get-Command dlltool.exe -ErrorAction SilentlyContinue)) {
+    $mingwCandidates = @(
+        "C:\tools\winlibs\mingw64\bin",
+        "C:\msys64\mingw64\bin",
+        "C:\mingw64\bin",
+        (Join-Path $env:LOCALAPPDATA "Programs\mingw64\bin")
+    )
+    foreach ($dir in $mingwCandidates) {
+        if (Test-Path (Join-Path $dir "dlltool.exe")) {
+            $env:PATH = "$dir;$env:PATH"
+            if (-not $Quiet) { Write-Host "MinGW: $dir" }
+            break
+        }
+    }
+    if (-not (Get-Command dlltool.exe -ErrorAction SilentlyContinue)) {
+        Write-Warning "Не найден dlltool.exe (MinGW-w64): сборка с GNU-тулчейном не слинкуется. Установите MinGW-w64 или используйте тулчейн MSVC."
+    }
+}
+
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP "zapret-manager-build"
 if (-not $Quiet) { Write-Host "cargo build --release (target: $env:CARGO_TARGET_DIR)" }
 

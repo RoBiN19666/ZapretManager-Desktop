@@ -73,18 +73,15 @@ impl Release {
     }
 
     /// Можно ли предлагать и ставить этот релиз этого менеджера.
+    ///
+    /// Поддерживаются оба ядра: 1.x и 2.x. Отсекаются только тестовые сборки
+    /// (prerelease): `2.0.0-rc*` и подобные.
     pub fn is_supported(&self) -> bool {
-        !self.prerelease && self.core().is_supported()
+        !self.prerelease
     }
 
     /// Человеческое объяснение, почему релиз не предлагается.
     pub fn unsupported_reason(&self) -> Option<String> {
-        if !self.core().is_supported() {
-            return Some(format!(
-                "{} — это zapret 2.x на новом ядре (winws2.exe + правила Lua). Менеджер работает с zapret 1.x и такую версию не устанавливает.",
-                self.tag
-            ));
-        }
         if self.prerelease {
             return Some(format!(
                 "{} — тестовая сборка (prerelease). Менеджер предлагает только стабильные релизы.",
@@ -247,10 +244,10 @@ pub fn list_releases(repo: &str, count: usize) -> Result<Vec<Release>, String> {
     Ok(out)
 }
 
-/// Список релизов для выбора версии: только те, что менеджер умеет ставить.
+/// Список релизов для выбора версии: только стабильные сборки (1.x и 2.x).
 ///
 /// Отброшенные теги возвращаются отдельно — чтобы интерфейс мог сказать
-/// «есть более новые, но это zapret 2.x / тестовая сборка».
+/// «есть более новые, но это тестовая сборка».
 pub fn list_supported_zapret(count: usize) -> Result<(Vec<Release>, Vec<String>), String> {
     let mut kept = Vec::new();
     let mut skipped = Vec::new();
@@ -262,9 +259,7 @@ pub fn list_supported_zapret(count: usize) -> Result<(Vec<Release>, Vec<String>)
         }
     }
     if kept.is_empty() {
-        return Err(
-            "Среди релизов zapret нет ни одного на поддерживаемом ядре 1.x.".to_string(),
-        );
+        return Err("Среди релизов zapret нет ни одной стабильной сборки.".to_string());
     }
     Ok((kept, skipped))
 }
@@ -277,11 +272,10 @@ pub fn latest_stable(repo: &str) -> Result<Release, String> {
         .ok_or_else(|| "В репозитории нет стабильных релизов (только тестовые).".to_string())
 }
 
-/// Последний релиз zapret, который менеджер умеет ставить.
+/// Последний стабильный релиз zapret.
 ///
-/// GitHub отдаёт релизы в порядке публикации, включая prerelease и zapret2.
-/// Берём первый поддерживаемый, а отброшенные возвращаем отдельно — чтобы
-/// интерфейс мог честно объяснить, почему «2.0.0-rc» не предлагается.
+/// GitHub отдаёт релизы в порядке публикации, включая prerelease.
+/// Берём первый стабильный (ядро 1.x или 2.x), отброшенные возвращаем отдельно.
 pub fn latest_supported_zapret() -> Result<(Release, Vec<String>), String> {
     let mut skipped: Vec<String> = Vec::new();
     for release in list_releases(ZAPRET_REPO, 15)? {
@@ -291,8 +285,7 @@ pub fn latest_supported_zapret() -> Result<(Release, Vec<String>), String> {
         skipped.push(release.tag.clone());
     }
     Err(
-        "Среди свежих релизов zapret нет ни одного на поддерживаемом ядре 1.x \
-         (все новые — zapret 2.x или тестовые сборки)."
+        "Среди свежих релизов zapret нет ни одной стабильной сборки (только тестовые)."
             .to_string(),
     )
 }
@@ -404,16 +397,16 @@ pub fn check_update(local_version: &str, force: bool) -> UpdateCheckResult {
         checked_at: Some(Instant::now()),
         ..Default::default()
     };
-    // Важно: «последний» релиз zapret — не то же самое, что «последний,
-    // который мы умеем ставить». Flowseal выпускает prerelease и уже перешёл
-    // на zapret2 (winws2.exe + Lua) — такие релизы отбрасываем и показываем
-    // пользователю как «пропущенные».
+    // Важно: «последний» релиз zapret — не то же самое, что «последний
+    // стабильный». Flowseal выпускает prerelease (`2.0.0-rc*`) — такие релизы
+    // отбрасываем и показываем пользователю как «пропущенные». Ядро 2.x
+    // поддерживается наравне с 1.x.
     let mut release = match latest_supported_zapret() {
         Ok((r, skipped)) => {
             res.source = "api".to_string();
             if !skipped.is_empty() {
                 log::info(format!(
-                    "Обновления zapret: пропущены неподдерживаемые релизы {}",
+                    "Обновления zapret: пропущены тестовые релизы {}",
                     skipped.join(", ")
                 ));
             }
@@ -441,7 +434,7 @@ pub fn check_update(local_version: &str, force: bool) -> UpdateCheckResult {
                         res.source = "version.txt".to_string();
                         Some(candidate)
                     } else {
-                        // version.txt тоже может указывать на 2.x — не предлагаем.
+                        // version.txt может указывать на тестовую сборку — её не предлагаем.
                         res.error = candidate
                             .unsupported_reason()
                             .unwrap_or_else(|| api_error.clone());
@@ -569,27 +562,37 @@ fn pinned_signer() -> Result<Option<&'static str>, String> {
     Ok(Some(pin))
 }
 
-/// Проверить Authenticode-подпись `winws.exe` из распакованного архива.
+/// Проверить Authenticode-подпись исполняемого файла ядра из распакованного архива.
 ///
 /// Подпись zapret обычно отсутствует — это нормально. Недействительная подпись
 /// означает испорченный или подменённый файл, и установку нужно остановить.
 fn check_winws_signature(payload: &Path) -> Result<(), String> {
-    let exe = payload.join("bin").join("winws.exe");
+    let mut exe = payload.join("bin").join("winws2.exe");
+    if !exe.is_file() {
+        exe = payload.join("bin").join("winws.exe");
+    }
     if !exe.is_file() {
         return Ok(());
     }
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "winws.exe".to_string());
     match winverify::check(&exe) {
         SignatureState::Valid => {
-            log::ok("winws.exe: подпись действительна");
+            log::ok(format!("{}: подпись действительна", name));
             Ok(())
         }
         SignatureState::Unsigned => {
-            log::warn("winws.exe без Authenticode-подписи (для zapret это обычное состояние)");
+            log::warn(format!(
+                "{} без Authenticode-подписи (для zapret это обычное состояние)",
+                name
+            ));
             Ok(())
         }
         SignatureState::Invalid(code) => Err(format!(
-            "winws.exe: подпись недействительна (0x{:08X}) — установка отменена",
-            code as u32
+            "{}: подпись недействительна (0x{:08X}) — установка отменена",
+            name, code as u32
         )),
     }
 }
@@ -749,10 +752,21 @@ fn stage_tree(
         let _ = std::fs::remove_dir_all(&staged);
         return Err(format!("Не удалось разложить файлы обновления: {}", e));
     }
+    // Смена ядра: в staged остаётся exe прежней версии (каталог скопирован из
+    // рабочей установки). Убираем его, чтобы в bin не лежало два движка.
+    let staged_bin = staged.join("bin");
+    let payload_bin = payload.join("bin");
+    if payload_bin.join("winws2.exe").is_file() {
+        let _ = std::fs::remove_file(staged_bin.join("winws.exe"));
+    } else if payload_bin.join("winws.exe").is_file() {
+        let _ = std::fs::remove_file(staged_bin.join("winws2.exe"));
+    }
     if !ZapretInstall::looks_valid(&staged) {
         let _ = std::fs::remove_dir_all(&staged);
-        return Err("После подготовки обновления в папке нет service.bat и bin\\winws.exe."
-            .to_string());
+        return Err(
+            "После подготовки обновления в папке нет service.bat и bin\\winws.exe / bin\\winws2.exe."
+                .to_string(),
+        );
     }
     Ok(staged)
 }
@@ -1010,33 +1024,10 @@ fn find_payload(extract: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    Err(if looks_like_zapret2(extract) {
-        "В архиве zapret 2.x (bin\\winws2.exe, правила Lua) — это другое ядро, менеджер его не устанавливает. \
-         Обновление отменено, текущая установка не тронута."
-            .to_string()
-    } else {
-        "В архиве не найдена папка zapret (service.bat + bin\\winws.exe).".to_string()
-    })
-}
-
-/// Похож ли распакованный архив на zapret 2.x (winws2.exe и/или каталог lua).
-fn looks_like_zapret2(dir: &Path) -> bool {
-    fn hit(path: &Path) -> bool {
-        path.join("bin").join("winws2.exe").is_file() || path.join("lua").is_dir()
-    }
-    if hit(dir) {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && hit(&path) {
-            return true;
-        }
-    }
-    false
+    Err(
+        "В архиве не найдена папка zapret (service.bat + bin\\winws.exe или bin\\winws2.exe)."
+            .to_string(),
+    )
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -1055,6 +1046,7 @@ fn should_preserve(rel: &str, opt: &UpdateOptions, exe_name: &str) -> bool {
         || rel == exe_name
         || rel == "utils/game_filter.enabled"
         || rel == "utils/check_updates.enabled"
+        || rel == "utils/youtube_ws.enabled"
     {
         return true;
     }
@@ -1237,6 +1229,7 @@ pub fn update_now(
     // Перезапуск ускорения.
     let mut rescanned = install.clone();
     rescanned.rescan();
+    let core_changed = rescanned.core != install.core;
     progress(95, "Перезапуск ускорения…");
     if options.restart_after {
         let ops2 = ZapretOps::new(rescanned.clone());
@@ -1268,6 +1261,25 @@ pub fn update_now(
     let (freed, removed) = ops::prune_backups(&install.root, 2);
 
     let mut summary = format!("Обновлено до версии {}.", release.tag);
+    if core_changed {
+        summary.push_str(&format!(
+            "\nЯдро ускорения: {} → {} ({}).",
+            install.core.label(),
+            rescanned.core.label(),
+            rescanned.winws_name()
+        ));
+        if service_installed && !options.restart_after {
+            summary.push_str(
+                "\nВнимание: служба zapret указывает на файлы прежнего ядра — переустановите службу на странице «Стратегии».",
+            );
+        }
+        log::info(format!(
+            "Ядро ускорения изменено: {} → {} ({})",
+            install.core.label(),
+            rescanned.core.label(),
+            rescanned.winws_name()
+        ));
+    }
     if let Some(path) = &backup {
         summary.push_str(&format!("\nРезервная копия: {}", path.to_string_lossy()));
     }
@@ -1364,7 +1376,10 @@ pub fn install_fresh(
         std::fs::create_dir_all(&temp_target).map_err(|e| e.to_string())?;
         copy_tree(&payload, &temp_target, &|_| false)?;
         if !ZapretInstall::looks_valid(&temp_target) {
-            return Err("После копирования в папке нет service.bat и bin\\winws.exe.".to_string());
+            return Err(
+                "После копирования в папке нет service.bat и bin\\winws.exe / bin\\winws2.exe."
+                    .to_string(),
+            );
         }
         move_dir(&temp_target, &target)
             .map_err(|e| format!("Не удалось переименовать {}: {}", target.to_string_lossy(), e))?;
@@ -1857,16 +1872,16 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_and_zapret2_are_not_offered() {
+    fn prerelease_not_offered_zapret2_supported() {
         let rc = parse_release(&release_json("2.0.0-rc", true)).unwrap();
         assert_eq!(rc.core(), Core::V2);
         assert!(!rc.is_supported());
-        assert!(rc.unsupported_reason().unwrap().contains("2.x"));
+        assert!(rc.unsupported_reason().unwrap().contains("тестовая"));
 
-        // Даже финальный 2.0.0 — другое ядро, его тоже не предлагаем.
+        // Финальный 2.0.0 — поддерживаемое ядро, его предлагаем.
         let stable_v2 = parse_release(&release_json("2.0.0", false)).unwrap();
-        assert!(!stable_v2.is_supported());
-        assert!(stable_v2.unsupported_reason().is_some());
+        assert!(stable_v2.is_supported());
+        assert!(stable_v2.unsupported_reason().is_none());
 
         // Тестовая сборка 1.x — тоже не для пользователя.
         let test_v1 = parse_release(&release_json("1.10.5-beta1", true)).unwrap();
@@ -1877,6 +1892,65 @@ mod tests {
         assert!(stable_v1.is_supported());
         assert!(stable_v1.unsupported_reason().is_none());
         assert!(stable_v1.zip_url().is_some());
+    }
+
+    #[test]
+    fn preserves_youtube_ws_setting() {
+        let opt = UpdateOptions::default();
+        assert!(should_preserve(
+            "utils/youtube_ws.enabled",
+            &opt,
+            "zapretmanager.exe"
+        ));
+        assert!(should_preserve(
+            "utils/game_filter.enabled",
+            &opt,
+            "zapretmanager.exe"
+        ));
+        assert!(!should_preserve("bin/winws2.exe", &opt, "zapretmanager.exe"));
+    }
+
+    /// Переход 1.x → 2.x: staged-каталог не должен содержать оба движка.
+    #[test]
+    fn staged_update_switches_core_and_drops_old_exe() {
+        let base = std::env::temp_dir().join(format!(
+            "zm-stage-core-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("zapret");
+        let payload = base.join("payload");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("lists")).unwrap();
+        std::fs::write(
+            root.join("service.bat"),
+            "set \"LOCAL_VERSION=1.10.4\"\r\nsc create zapret binPath= \"%BIN_PATH%winws.exe\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("bin").join("winws.exe"), b"OLD").unwrap();
+
+        std::fs::create_dir_all(payload.join("bin")).unwrap();
+        std::fs::create_dir_all(payload.join("lua")).unwrap();
+        std::fs::write(
+            payload.join("service.bat"),
+            "set \"LOCAL_VERSION=2.0.0\"\r\nsc create zapret binPath= \"%BIN_PATH%winws2.exe\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(payload.join("bin").join("winws2.exe"), b"NEW").unwrap();
+        std::fs::write(payload.join("lua").join("blobs.lua"), "-- lua\n").unwrap();
+
+        let opt = UpdateOptions::default();
+        let staged = stage_tree(&root, &payload, &opt, "zapretmanager.exe", "2.0.0").unwrap();
+        assert!(!staged.join("bin").join("winws.exe").is_file(), "старый exe должен быть убран");
+        assert!(staged.join("bin").join("winws2.exe").is_file());
+        let inst = ZapretInstall::new(&staged.to_string_lossy());
+        assert_eq!(inst.core, Core::V2);
+        assert!(inst.is_valid());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1987,44 +2061,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Установка zapret 2.x отклоняется до скачивания — даже если релиз
-    /// пришёл «ручным» путём (тег, старая ссылка).
+    /// Стабильный zapret 2.x принимается, тестовый — нет (без сети).
     #[test]
-    fn update_and_fresh_install_reject_zapret2() {
-        let install = ZapretInstall::default();
-        let release = Release {
+    fn accepts_stable_zapret2_rejects_prerelease() {
+        let stable = Release {
+            tag: "2.0.0".to_string(),
+            prerelease: false,
+            ..Default::default()
+        };
+        assert!(stable.is_supported());
+        assert!(stable.unsupported_reason().is_none());
+
+        let rc = Release {
             tag: "2.0.0-rc".to_string(),
             prerelease: true,
             ..Default::default()
         };
-        let err = update_now(&install, &release, &UpdateOptions::default(), |_, _| {})
-            .expect_err("2.x не должен устанавливаться");
-        assert!(err.contains("2.x"), "неожиданная ошибка: {}", err);
-
-        let dir = std::env::temp_dir().join(format!("zm-fresh-test-{}", std::process::id()));
-        let err = install_fresh(&release, &dir, |_, _| {}).expect_err("2.x не должен ставиться");
-        assert!(err.contains("2.x"), "неожиданная ошибка: {}", err);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!rc.is_supported());
+        assert!(rc.unsupported_reason().is_some());
     }
 
-    /// Сетевой тест: реальный GitHub API сейчас отдаёт `2.0.0-rc` первым,
-    /// и он обязан быть пропущен. Запускается вручную:
-    /// `cargo test -- --ignored live_api`.
+    /// Сетевой тест: реальный GitHub API отдаёт `2.0.0-rc` первым,
+    /// и он обязан быть пропущен (стабильные 1.x и 2.x — принимаются).
+    /// Запускается вручную: `cargo test -- --ignored live_api`.
     #[test]
     #[ignore = "требует доступа к api.github.com"]
-    fn live_api_skips_zapret2_and_prerelease() {
+    fn live_api_skips_prerelease() {
         let (release, skipped) = latest_supported_zapret().expect("GitHub API недоступен");
-        assert_eq!(release.core(), Core::V1);
         assert!(!release.prerelease);
-        assert!(
-            skipped.iter().any(|tag| tag.starts_with("2.")),
-            "ожидали пропущенный 2.x, получили {:?}",
-            skipped
-        );
         for tag in &skipped {
             assert!(
-                Core::from_version(tag) == Core::V2 || tag.contains('-'),
-                "пропущенный релиз {} должен быть 2.x или тестовым",
+                tag.contains('-'),
+                "пропущенный релиз {} должен быть тестовым",
                 tag
             );
         }

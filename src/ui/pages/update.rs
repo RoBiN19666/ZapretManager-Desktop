@@ -31,7 +31,11 @@ impl App {
         let zapret_current = if self.install.version.is_empty() {
             "не найден".to_string()
         } else {
-            self.install.version.clone()
+            format!(
+                "{} ({})",
+                self.install.version,
+                self.install.core.label()
+            )
         };
         let zapret_latest = self
             .update_state
@@ -240,7 +244,7 @@ impl App {
                     ui,
                     &p,
                     &format!(
-                        "Новее есть {}, но это не предлагается: zapret 2.x работает на другом ядре (winws2.exe + Lua), а тестовые сборки менеджер не ставит. Вы остаётесь на поддерживаемой ветке 1.x.",
+                        "Новее есть {}, но это тестовые сборки (prerelease) — менеджер предлагает только стабильные релизы.",
                         skipped.join(", ")
                     ),
                 );
@@ -253,6 +257,18 @@ impl App {
                     rel.name.clone()
                 };
                 ui.label(RichText::new(title).size(15.0).strong().color(p.text));
+                if self.install.is_valid() && rel.core() != self.install.core {
+                    ui.label(
+                        RichText::new(format!(
+                            "Это обновление сменит ядро: {} → {} ({}). Служба будет пересоздана уже с новым ядром, списки и настройки сохранятся.",
+                            self.install.core.label(),
+                            rel.core().label(),
+                            rel.core().exe_name()
+                        ))
+                        .size(11.5)
+                        .color(p.warn),
+                    );
+                }
                 if !rel.published.is_empty() {
                     ui.label(
                         RichText::new(format!(
@@ -358,7 +374,7 @@ impl App {
             w::small(
                 ui,
                 &p,
-                "Можно поставить не только последнюю, но и любую другую версию — например, откатиться назад, если в новой что-то сломалось. Списки и настройки сохраняются. В списке только сборки на ядре zapret 1.x: 2.x (winws2 + Lua) и тестовые сборки менеджер не устанавливает.",
+                "Можно поставить не только последнюю, но и любую другую версию — например, откатиться назад, если в новой что-то сломалось. Списки и настройки сохраняются. Доступны стабильные сборки обоих ядер: 1.x (winws.exe) и 2.x (winws2.exe + Lua); тестовые сборки менеджер не устанавливает.",
             );
             ui.add_space(8.0);
             let names: Vec<String> = self

@@ -16,18 +16,6 @@ use crate::ui::widgets as w;
 impl App {
     pub(crate) fn page_test(&mut self, ui: &mut Ui) {
         let p = self.p;
-        if let Some(note) = self.install.unsupported_note() {
-            w::card(ui, &p, "Тест стратегий zapret 2.x", |ui| {
-                w::small(ui, &p, &note);
-                ui.add_space(6.0);
-                w::muted(
-                    ui,
-                    &p,
-                    "Тест запускает winws.exe из стратегий 1.x, поэтому для zapret2 он недоступен.",
-                );
-            });
-            return;
-        }
         if !self.install.is_valid() {
             w::card(ui, &p, "Тест стратегий", |ui| {
                 w::small(ui, &p, "Папка zapret не найдена. Укажите её в «Настройки» → «Папка zapret».");
@@ -130,6 +118,14 @@ impl App {
         });
 
         w::card(ui, &p, "Автоподбор стратегии", |ui| {
+            if self.install.is_v2() {
+                w::small(
+                    ui,
+                    &p,
+                    "Автоподбор работает только со стратегиями zapret 1.x: он перебирает параметры --dpi-desync, которых в Lua-профилях 2.x нет. Для zapret 2.x выбирайте стратегию вручную — все general*.bat уже разобраны на странице «Стратегии».",
+                );
+                return;
+            }
             w::small(
                 ui,
                 &p,

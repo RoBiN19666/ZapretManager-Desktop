@@ -5,6 +5,7 @@ use eframe::egui::{self, RichText, Ui};
 use crate::engine::gamefilter::{GameFilterMode, GameFilterState};
 use crate::engine::log::LogLevel;
 use crate::engine::ops::ZapretOps;
+use crate::engine::youtube_ws::{WsMode, YoutubeWsState};
 use crate::engine::{autostart, sys};
 use crate::util::is_port_range_valid;
 
@@ -17,6 +18,7 @@ impl App {
         self.pages.settings.mode = gf.mode.clone();
         self.pages.settings.tcp = gf.tcp_range.clone();
         self.pages.settings.udp = gf.udp_range.clone();
+        self.pages.settings.ws_mode = YoutubeWsState::load(&self.install.root).mode;
         self.pages.settings.theme_index = match self.ini.get("Theme", "auto").as_str() {
             "dark" => 1,
             "light" => 2,
@@ -89,6 +91,22 @@ impl App {
                     .size(12.0)
                     .color(if valid { p2.text } else { p2.warn }),
             );
+            if valid {
+                ui.label(
+                    RichText::new(format!(
+                        "Ядро: {} ({})   •   версия zapret: {}",
+                        self.install.core.label(),
+                        self.install.winws_name(),
+                        if self.install.version.is_empty() {
+                            "не определена"
+                        } else {
+                            &self.install.version
+                        }
+                    ))
+                    .size(11.5)
+                    .color(p2.text_muted),
+                );
+            }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if w::secondary(ui, &p2, "Указать папку…").clicked() {
@@ -187,6 +205,66 @@ impl App {
                 }
             });
         });
+
+        // YouTube WS (только zapret 2.x)
+        if valid && self.install.is_v2() {
+            w::card(ui, &p2, "YouTube WS (zapret 2.x)", |ui| {
+                w::small(
+                    ui,
+                    &p2,
+                    "Отдельный профиль GooglevideoWS для загрузки видео: подмешивает Lua-скрипты wssize и меняет размер TCP-окна. Хранится в utils\\youtube_ws.enabled.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for mode in WsMode::ALL {
+                        let selected = self.pages.settings.ws_mode == mode;
+                        if w::mode_button(ui, &p2, mode.label(), selected).clicked() && !selected {
+                            self.pages.settings.ws_mode = mode;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(self.pages.settings.ws_mode.description())
+                        .size(11.5)
+                        .color(p2.text_muted),
+                );
+                let saved = YoutubeWsState::load(&self.install.root);
+                let mut current = format!("Сейчас: mode={}", saved.mode.as_str());
+                if saved.from_missing_file {
+                    current.push_str(" (файла нет — zapret 2.x включит ws-disorder)");
+                }
+                ui.label(RichText::new(current).size(11.5).color(p2.text_muted));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if w::primary(ui, &p2, "Применить").clicked() {
+                        let st = YoutubeWsState {
+                            mode: self.pages.settings.ws_mode,
+                            from_missing_file: false,
+                        };
+                        match st.save(&self.install.root) {
+                            Ok(()) => {
+                                self.notify("Режим YouTube WS сохранён.", LogLevel::Ok);
+                                self.restart_after_change("YouTube WS обновлён");
+                                self.refresh_state(false);
+                            }
+                            Err(e) => self.notify(
+                                format!("Не удалось сохранить: {}", e),
+                                LogLevel::Error,
+                            ),
+                        }
+                    }
+                });
+            });
+        } else if valid {
+            w::card(ui, &p2, "YouTube WS (zapret 2.x)", |ui| {
+                w::small(
+                    ui,
+                    &p2,
+                    "Режим YouTube WS есть только в zapret 2.x (ядро zapret2). В установленной версии 1.x его нет — при необходимости обновите zapret на странице «Обновление».",
+                );
+            });
+        }
 
         // IPSet
         w::card(ui, &p2, "IP-фильтр (IPSet)", |ui| {

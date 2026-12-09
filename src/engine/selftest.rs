@@ -89,46 +89,37 @@ pub fn run(install: &ZapretInstall) -> Vec<Check> {
     let _ = gf_path;
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Стратегии и .bat-парсер
+    // Стратегии и .bat-парсер (1.x и 2.x)
     if install.is_valid() {
-        if install.is_zapret2() {
-            // Ядро 2.x не поддерживается: парсер .bat к нему неприменим,
-            // и это не ошибка самопроверки.
-            add(
-                "Стратегии (.bat → argv)",
-                true,
-                "ядро zapret 2.x — разбор стратегий не требуется".to_string(),
-            );
-        } else {
-            let mut total = 0usize;
-            let mut failed = Vec::new();
-            let gf = GameFilterState::load(&install.root);
-            for strategy in &install.strategies {
-                total += 1;
-                match bat::get_argv(install, strategy, &gf) {
-                    Ok(argv) if !argv.is_empty() => {}
-                    Ok(_) => failed.push(format!("{}: пустые аргументы", strategy.name)),
-                    Err(e) => failed.push(format!("{}: {}", strategy.name, e)),
-                }
+        let mut total = 0usize;
+        let mut failed = Vec::new();
+        let gf = GameFilterState::load(&install.root);
+        for strategy in &install.strategies {
+            total += 1;
+            match bat::get_argv(install, strategy, &gf) {
+                Ok(argv) if !argv.is_empty() => {}
+                Ok(_) => failed.push(format!("{}: пустые аргументы", strategy.name)),
+                Err(e) => failed.push(format!("{}: {}", strategy.name, e)),
             }
-            add(
-                "Стратегии (.bat → argv)",
-                total > 0 && failed.is_empty(),
-                if failed.is_empty() {
-                    format!("разобрано {}/{}", total, total)
-                } else {
-                    failed.join("; ")
-                },
-            );
         }
+        add(
+            "Стратегии (.bat → argv)",
+            total > 0 && failed.is_empty(),
+            if failed.is_empty() {
+                format!("разобрано {}/{}, ядро {}", total, total, install.core.label())
+            } else {
+                failed.join("; ")
+            },
+        );
         add(
             "Установка zapret",
             true,
             format!(
-                "{} (версия {}, ядро {})",
+                "{} (версия {}, ядро {}, {})",
                 install.root,
                 if install.version.is_empty() { "?" } else { &install.version },
-                install.core.label()
+                install.core.label(),
+                install.winws_name()
             ),
         );
     } else {
@@ -138,6 +129,81 @@ pub fn run(install: &ZapretInstall) -> Vec<Check> {
             "папка zapret не найдена — укажите --root".to_string(),
         );
     }
+
+    // zapret 2.x: определение ядра, разбор .bat и профиль YouTube WS
+    let dir = temp_dir("v2");
+    let v2 = dir.join("zapret-discord-youtube-2.0.0");
+    let _ = std::fs::create_dir_all(v2.join("bin"));
+    let _ = std::fs::create_dir_all(v2.join("lists"));
+    let _ = std::fs::create_dir_all(v2.join("lua"));
+    let _ = std::fs::create_dir_all(v2.join("utils"));
+    let _ = textfile::write_text(
+        &v2.join("service.bat"),
+        "set \"LOCAL_VERSION=2.0.0\"\r\nsc create zapret binPath= \"\\\"%BIN_PATH%winws2.exe\\\" !ARGS!\"\r\n",
+    );
+    let _ = textfile::write_text(&v2.join("bin").join("winws2.exe"), "");
+    for name in ["zapret-lib.lua", "zapret-antidpi.lua", "blobs.lua"] {
+        let _ = textfile::write_text(&v2.join("lua").join(name), "-- lua\n");
+    }
+    let _ = textfile::write_text(
+        &v2.join("general.bat"),
+        "@echo off\r\n\
+set \"BIN=%~dp0bin\\\"\r\n\
+set \"LISTS=%~dp0lists\\\"\r\n\
+set \"LUA=%~dp0lua\\\"\r\n\
+start \"zapret\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% %YoutubeWSOptions% ^\r\n\
+\r\n\
+--lua-init=@\"%LUA%zapret-lib.lua\" ^\r\n\
+--new ^\r\n\
+\r\n\
+%YoutubeWSProfile% --name=\"Domain Quic\" --filter-udp=443 --lua-desync=fake:blob=quic_google\r\n",
+    );
+    let inst_v2 = ZapretInstall::new(&v2.to_string_lossy());
+    let gf_default = GameFilterState::default();
+    let argv = inst_v2
+        .strategies
+        .first()
+        .and_then(|s| bat::get_argv(&inst_v2, s, &gf_default).ok())
+        .unwrap_or_default();
+    let ws_v2_ok = inst_v2.core == super::install::Core::V2
+        && inst_v2.is_valid()
+        && argv.first().map(|a| a == "--chdir").unwrap_or(false)
+        && argv.iter().any(|a| a.contains("--wf-tcp-out=80,443,12"))
+        && argv.iter().any(|a| a.contains("--name=GooglevideoWS"))
+        && argv.iter().any(|a| a.contains("wssize-retry.lua"))
+        && argv.iter().any(|a| a.contains("quic_google"));
+    add(
+        "zapret 2.x: .bat, --chdir и YouTube WS",
+        ws_v2_ok,
+        format!(
+            "ядро {}, стратегий {}, аргументов {}",
+            inst_v2.core.label(),
+            inst_v2.strategies.len(),
+            argv.len()
+        ),
+    );
+
+    // YouTube WS: файл настроек и подстановки
+    let ws_mode = super::youtube_ws::YoutubeWsState {
+        mode: super::youtube_ws::WsMode::Disorder2,
+        from_missing_file: false,
+    };
+    let saved = ws_mode.save(&v2.to_string_lossy()).is_ok();
+    let loaded_ws = super::youtube_ws::YoutubeWsState::load(&v2.to_string_lossy());
+    let ws_ok = saved
+        && loaded_ws.mode == super::youtube_ws::WsMode::Disorder2
+        && loaded_ws
+            .options(&v2.to_string_lossy())
+            .contains("--ipcache-hostname=1")
+        && loaded_ws
+            .profile(&v2.to_string_lossy())
+            .contains("endhost-3");
+    add(
+        "YouTube WS: режим и аргументы",
+        ws_ok,
+        format!("режим {}", loaded_ws.mode.as_str()),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 
     // Списки: baseline + сохранение из редактора
     let dir = temp_dir("lists");

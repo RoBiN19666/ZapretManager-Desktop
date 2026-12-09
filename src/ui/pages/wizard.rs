@@ -641,8 +641,8 @@ impl App {
 
                 if install_zapret {
                     let parent = std::path::PathBuf::from(&zapret_dir);
-                    // Только поддерживаемое ядро 1.x: 2.x и тестовые сборки
-                    // мастер не ставит (см. update::latest_supported_zapret).
+                    // Стабильные сборки: 1.x и 2.x (2.x — на ядре zapret2).
+                    // Тестовые (prerelease) мастер не ставит.
                     match update::latest_supported_zapret().and_then(|(release, _skipped)| {
                         update::install_fresh(&release, &parent, |percent, stage| {
                             let pct = percent * zapret_span / 100;

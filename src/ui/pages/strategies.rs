@@ -38,18 +38,6 @@ impl App {
 
     pub(crate) fn page_strategies(&mut self, ui: &mut Ui) {
         let p = self.p;
-        if let Some(note) = self.install.unsupported_note() {
-            w::card(ui, &p, "Стратегии zapret 2.x", |ui| {
-                w::small(ui, &p, &note);
-                ui.add_space(6.0);
-                w::muted(
-                    ui,
-                    &p,
-                    "Управляйте такой установкой через её собственный service.bat. Менеджер видит папку, но не запускает и не обновляет её.",
-                );
-            });
-            return;
-        }
         if !self.install.is_valid() {
             w::card(ui, &p, "Стратегии не найдены", |ui| {
                 w::small(
@@ -92,10 +80,18 @@ impl App {
             .as_ref()
             .map(|s| tester::strategy_command(&self.install, s))
             .unwrap_or_default();
-        let caption = strategy
+        let mut caption = strategy
             .as_ref()
             .map(|s| format!("{}  •  {}", s.name, s.description))
             .unwrap_or_default();
+        if self.install.is_v2() {
+            caption.push_str(&format!(
+                "\nЯдро: {} ({})  •  YouTube WS: {}",
+                self.install.core.label(),
+                self.install.winws_name(),
+                self.state.ws_mode.label()
+            ));
+        }
         let warning = strategy
             .as_ref()
             .filter(|s| s.warning)
@@ -276,8 +272,13 @@ impl App {
             ui.label(RichText::new(&caption).size(11.5).color(p.text_muted));
         });
 
-        w::card(ui, &p, "Команда запуска (winws.exe)", |ui| {
-            w::code_block(ui, &p, &preview);
-        });
+        w::card(
+            ui,
+            &p,
+            &format!("Команда запуска ({})", self.install.winws_name()),
+            |ui| {
+                w::code_block(ui, &p, &preview);
+            },
+        );
     }
 }

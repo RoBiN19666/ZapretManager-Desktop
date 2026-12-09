@@ -27,17 +27,26 @@ fn main() {
     let (major, minor, patch) = version_parts(&version);
 
     // .rc: иконка и манифест — по возможности, VERSIONINFO — всегда.
+    //
+    // windres/rc.exe плохо переносят кириллицу в путях (а папка проекта может
+    // быть, например, `C:\Проекты\Zapret`): копируем ресурсы в OUT_DIR и
+    // ссылаемся в .rc уже на копии в ASCII-пути.
     let mut rc = String::from("#pragma code_page(65001)\n");
-    let icon = manifest.join("assets").join("zapret-manager.ico");
-    if icon.is_file() {
+    let icon_src = manifest.join("assets").join("zapret-manager.ico");
+    let icon = out.join("zapret-manager.ico");
+    let icon_ok = icon_src.is_file() && std::fs::copy(&icon_src, &icon).is_ok();
+    if icon_ok {
         rc.push_str(&format!("1 ICON \"{}\"\n", rc_path(&icon)));
     } else {
         println!(
             "cargo:warning=assets/zapret-manager.ico не найден — exe останется без иконки"
         );
     }
-    let app_manifest = manifest.join("app.manifest");
-    if app_manifest.is_file() {
+    let app_manifest_src = manifest.join("app.manifest");
+    let app_manifest = out.join("app.manifest");
+    let manifest_ok =
+        app_manifest_src.is_file() && std::fs::copy(&app_manifest_src, &app_manifest).is_ok();
+    if manifest_ok {
         rc.push_str(&format!("1 24 \"{}\"\n", rc_path(&app_manifest)));
     } else {
         println!("cargo:warning=app.manifest не найден — exe останется без манифеста");
@@ -89,10 +98,6 @@ FILETYPE 0x1L
         };
         let obj = out.join("zapret-manager-res.o");
         let status = Command::new(&windres)
-            .arg("-I")
-            .arg(manifest.join("assets"))
-            .arg("-I")
-            .arg(&manifest)
             .arg("-i")
             .arg(&rc_path)
             .arg("-o")

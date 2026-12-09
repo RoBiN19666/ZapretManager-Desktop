@@ -110,7 +110,7 @@ impl Page {
             Page::Test => "Автоматический прогон стратегий с наглядными результатами",
             Page::Sites => "Диагностика блокировки и добавление адресов в списки",
             Page::TgProxy => "Ускорение Telegram через WebSocket (TG WS Proxy)",
-            Page::Settings => "Игровой фильтр, IP-список, фейк-пакеты и прочие параметры",
+            Page::Settings => "Игровой фильтр, YouTube WS, IP-список, фейк-пакеты и прочие параметры",
             Page::Lists => "Домены и IP, к которым применяется ускорение",
             Page::Update => "Все компоненты и обновления в одном месте",
             Page::Diagnostics => "Поиск конфликтов и типичных проблем с ускорением",
@@ -355,6 +355,7 @@ pub struct SettingsState {
     pub mode: crate::engine::gamefilter::GameFilterMode,
     pub tcp: String,
     pub udp: String,
+    pub ws_mode: crate::engine::youtube_ws::WsMode,
     pub theme_index: usize,
     pub scale: i32,
     pub fakes: Vec<FakeFile>,
@@ -373,6 +374,7 @@ impl Default for SettingsState {
             mode: crate::engine::gamefilter::GameFilterMode::Disabled,
             tcp: "1024-65535".to_string(),
             udp: "1024-65535".to_string(),
+            ws_mode: crate::engine::youtube_ws::WsMode::Disorder,
             theme_index: 0,
             scale: 100,
             fakes: Vec::new(),
@@ -2605,29 +2607,6 @@ impl App {
         });
         ui.add_space(6.0);
         ui.separator();
-        self.core_banner(ui);
-    }
-
-    /// Предупреждение о неподдерживаемом ядре (zapret 2.x) на всех страницах.
-    fn core_banner(&self, ui: &mut egui::Ui) {
-        let Some(note) = self.install.unsupported_note() else {
-            return;
-        };
-        let p = self.p;
-        ui.add_space(8.0);
-        egui::Frame::NONE
-            .fill(p.surface_alt)
-            .stroke(egui::Stroke::new(1.0_f32, p.warn))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Zapret 2.x — другое ядро, менеджер его не ведёт")
-                        .font(FontId::new(13.5, egui::FontFamily::Name("bold".into())))
-                        .color(p.warn),
-                );
-                ui.label(RichText::new(note).size(12.0).color(p.text_dim));
-            });
     }
 }
 

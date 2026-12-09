@@ -1,8 +1,11 @@
-//! Аудит fake-файлов (blob) winws и докачивание отсутствующих.
+//! Аудит fake-файлов (blob) и докачивание отсутствующих.
 //!
-//! Стратегии ссылаются на `*.bin` через `--dpi-desync-fake-*`,
-//! `--dpi-desync-split-seqovl-pattern` и `--dpi-desync-fakedsplit-pattern`.
-//! Если файла нет, winws.exe завершается с ошибкой до создания WinDivert.
+//! В zapret 1.x стратегии ссылаются на `*.bin` напрямую через
+//! `--dpi-desync-fake-*`, `--dpi-desync-split-seqovl-pattern` и
+//! `--dpi-desync-fakedsplit-pattern`. В zapret 2.x имена блобов заданы в
+//! `lua\blobs.lua` (`ACTIVE_DISCORD = "ACTIVE_DISCORD_UDP.bin"`), а стратегии
+//! ссылаются на них через `blob=...`. Если файла нет, ядро завершается с
+//! ошибкой до создания WinDivert.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,6 +16,7 @@ use super::http;
 use super::install::ZapretInstall;
 use super::log;
 use super::paths;
+use super::textfile;
 
 #[derive(Debug, Clone)]
 pub struct BlobRef {
@@ -71,6 +75,9 @@ fn blob_path(install: &ZapretInstall, value: &str) -> PathBuf {
 
 /// Собрать все blob-ссылки стратегий и проверить наличие файлов.
 pub fn audit(install: &ZapretInstall) -> BlobAudit {
+    if install.is_v2() {
+        return audit_lua_blobs(install);
+    }
     let mut audit = BlobAudit::default();
     let gf = GameFilterState::load(&install.root);
     let mut seen: HashSet<String> = HashSet::new();
@@ -113,6 +120,61 @@ pub fn audit(install: &ZapretInstall) -> BlobAudit {
             } else {
                 audit.missing.push(blob);
             }
+        }
+    }
+    audit
+}
+
+/// Аудит блобов zapret 2.x: имена берутся из `lua\blobs.lua`.
+fn audit_lua_blobs(install: &ZapretInstall) -> BlobAudit {
+    let mut audit = BlobAudit::default();
+    let file = install.lua_dir().join("blobs.lua");
+    if !file.is_file() {
+        return audit;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in textfile::read(&file).lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("--") {
+            continue;
+        }
+        let Some((name, rest)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let rest = rest.trim();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else { continue };
+        let value = rest[..end].trim();
+        if !value.to_lowercase().ends_with(".bin") {
+            continue;
+        }
+        let path = install.bin_dir().join(value);
+        if !seen.insert(path.to_string_lossy().to_lowercase()) {
+            continue;
+        }
+        let exists = path.is_file()
+            && std::fs::metadata(&path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let blob = BlobRef {
+            key: name.to_string(),
+            path,
+            strategy: "blobs.lua".to_string(),
+        };
+        if exists {
+            audit.referenced.push(blob);
+        } else {
+            audit.missing.push(blob);
         }
     }
     audit

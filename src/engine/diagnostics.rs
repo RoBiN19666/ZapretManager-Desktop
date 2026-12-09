@@ -128,14 +128,27 @@ pub fn run(
 
     step("Установка zapret…");
     let valid = install.is_valid();
-    if let Some(note) = install.unsupported_note() {
+    if valid {
         b.add(
             "Система",
-            "Ядро zapret",
-            Severity::Warn,
-            note,
-            "Это не ошибка установки: zapret 2.x работает сам через свой service.bat. Менеджер не запускает его стратегии и не предлагает обновления на 2.x.",
+            "Ядро обхода",
+            Severity::Ok,
+            format!(
+                "{} — {} ({})",
+                install.core.label(),
+                if install.is_v2() {
+                    "winws2.exe, профили Lua, YouTube WS"
+                } else {
+                    "классический winws.exe"
+                },
+                install.winws_name()
+            ),
+            "",
         );
+        if install.is_v2() {
+            check_zapret2_files(install, &mut b);
+        }
+        check_service_core(install, &mut b);
     }
     if valid {
         let version = if install.version.is_empty() {
@@ -263,18 +276,24 @@ pub fn run(
     step("Состояние ускорения…");
     let state = ops.get_state();
     let snap = service::query("zapret");
+    // Имя реально запущенного процесса, а не ожидаемого ядра установки.
+    let running_name = sys::list_processes()
+        .iter()
+        .find(|p| super::ops::is_winws_process(&p.name))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| install.winws_name().to_string());
     if state.winws_running {
         b.add(
             "Ускорение",
-            "Процесс winws.exe",
+            &format!("Процесс {}", running_name),
             Severity::Ok,
-            "winws.exe запущен.".to_string(),
+            format!("{} запущен.", running_name),
             "",
         );
     } else if !snap.installed {
         b.add(
             "Ускорение",
-            "Процесс winws.exe",
+            &format!("Процесс {}", install.winws_name()),
             Severity::Warn,
             "Ускорение не запущено.".to_string(),
             "Запустите стратегию на странице «Стратегии».",
@@ -330,13 +349,8 @@ pub fn run(
                     ops.service_install_root().unwrap_or_default()
                 ),
                 &format!(
-                    "Менеджер управляет папкой {}. {}",
-                    install.root,
-                    if install.is_zapret2() {
-                        "Службой zapret 2.x управляет его собственный service.bat — менеджер её не переустанавливает."
-                    } else {
-                        "Переустановите службу из нужной папки (страница «Обзор»)."
-                    }
+                    "Менеджер управляет папкой {}. Переустановите службу из нужной папки (страница «Обзор»).",
+                    install.root
                 ),
             );
         } else if ops.service_path_missing() {
@@ -355,8 +369,10 @@ pub fn run(
             "Ускорение",
             "Зависший драйвер WinDivert",
             Severity::Error,
-            "Служба WinDivert активна, но winws.exe не запущен — драйвер занят и блокирует запуск."
-                .to_string(),
+            format!(
+                "Служба WinDivert активна, но {} не запущен — драйвер занят и блокирует запуск.",
+                install.winws_name()
+            ),
             "Удалите зависший драйвер WinDivert.",
         );
         b.action("windivert", "Удалить WinDivert");
@@ -606,7 +622,10 @@ pub fn run(
             "Ускорение",
             "Служба WinDivert",
             Severity::Warn,
-            "Служба WinDivert запущена без winws.exe.".to_string(),
+            format!(
+                "Служба WinDivert запущена без {}.",
+                install.winws_name()
+            ),
             "Очистите её, чтобы избежать конфликта.",
         );
         b.action("windivert", "Очистить WinDivert");
@@ -878,9 +897,164 @@ fn admin_error() -> String {
     }
 }
 
+/// Проверка, что служба zapret запускает то же ядро, что лежит в папке.
+///
+/// После обновления 1.x → 2.x служба может остаться с путём к старому winws.exe:
+/// тогда после перезагрузки запустится прежнее ядро, а не установленное.
+fn check_service_core(install: &ZapretInstall, b: &mut Builder) {
+    let snap = service::query("zapret");
+    if !snap.installed || snap.image_path.trim().is_empty() {
+        return;
+    }
+    // Служба из другой папки — этот случай описывает проверка «Папка службы».
+    if let Some(root) = ZapretInstall::service_root_from_registry() {
+        if !root.eq_ignore_ascii_case(&install.root) {
+            return;
+        }
+    }
+    let image = snap.image_path.to_lowercase();
+    let image_v2 = image.contains("winws2.exe");
+    let image_v1 = image.contains("winws.exe");
+    if image_v2 == install.is_v2() || (!image_v2 && !image_v1) {
+        return;
+    }
+    b.add(
+        "Ускорение",
+        "Ядро службы zapret",
+        Severity::Error,
+        format!(
+            "Служба zapret запускает {} ({}), а в папке установлено {} ({}).",
+            if image_v2 { "winws2.exe" } else { "winws.exe" },
+            if image_v2 { "zapret 2.x" } else { "zapret 1.x" },
+            install.winws_name(),
+            install.core.label()
+        ),
+        "Переустановите службу на странице «Стратегии» — иначе после перезагрузки запустится прежнее ядро.",
+    );
+    b.action("reinstall_service", "Переустановить службу");
+}
+
+/// Проверки файлов zapret 2.x: Lua-скрипты, обязательные фейки и YouTube WS.
+fn check_zapret2_files(install: &ZapretInstall, b: &mut Builder) {
+    let lua = install.lua_dir();
+    if !lua.is_dir() {
+        b.add(
+            "Система",
+            "Lua-скрипты zapret2",
+            Severity::Error,
+            "Папка lua не найдена.".to_string(),
+            "Стратегии 2.x запускают профили на Lua — без папки lua ускорение не работает. Переустановите zapret.",
+        );
+        return;
+    }
+    let required = ["zapret-lib.lua", "zapret-antidpi.lua", "blobs.lua"];
+    let missing: Vec<&str> = required
+        .iter()
+        .copied()
+        .filter(|name| !lua.join(name).is_file())
+        .collect();
+    if missing.is_empty() {
+        b.add(
+            "Система",
+            "Lua-скрипты zapret2",
+            Severity::Ok,
+            "Основные скрипты на месте: zapret-lib.lua, zapret-antidpi.lua, blobs.lua.".to_string(),
+            "",
+        );
+    } else {
+        b.add(
+            "Система",
+            "Lua-скрипты zapret2",
+            Severity::Error,
+            format!("Не хватает файлов в lua: {}.", missing.join(", ")),
+            "Переустановите zapret — стратегии 2.x без этих скриптов не запускаются.",
+        );
+    }
+
+    let fakes = ["ACTIVE_DISCORD_UDP.bin", "ACTIVE_GAME_UDP.bin"];
+    let missing: Vec<&str> = fakes
+        .iter()
+        .copied()
+        .filter(|name| !install.bin_dir().join(name).is_file())
+        .collect();
+    if missing.is_empty() {
+        b.add(
+            "Ускорение",
+            "Фейк-пакеты 2.x",
+            Severity::Ok,
+            "ACTIVE_DISCORD_UDP.bin и ACTIVE_GAME_UDP.bin на месте.".to_string(),
+            "",
+        );
+    } else {
+        b.add(
+            "Ускорение",
+            "Фейк-пакеты 2.x",
+            Severity::Error,
+            format!("Не найдены фейки в bin: {}.", missing.join(", ")),
+            "Без них профили Discord Voice и GameFilter UDP не запустятся. Переустановите zapret или замените фейки на странице «Настройки».",
+        );
+    }
+
+    let ws = super::youtube_ws::YoutubeWsState::load(&install.root);
+    if !ws.mode.is_on() {
+        b.add(
+            "Ускорение",
+            "YouTube WS",
+            Severity::Ok,
+            "Режим YouTube WS выключен.".to_string(),
+            "",
+        );
+        return;
+    }
+    let missing: Vec<String> = super::youtube_ws::required_scripts(&install.root)
+        .into_iter()
+        .filter(|p| !p.is_file())
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string())
+        })
+        .collect();
+    if missing.is_empty() {
+        b.add(
+            "Ускорение",
+            "YouTube WS",
+            Severity::Ok,
+            format!("Режим «{}» — скрипты wssize на месте.", ws.mode.label()),
+            "",
+        );
+    } else {
+        b.add(
+            "Ускорение",
+            "YouTube WS",
+            Severity::Error,
+            format!(
+                "Включён режим «{}», но в lua нет: {}.",
+                ws.mode.label(),
+                missing.join(", ")
+            ),
+            "Переустановите zapret или выключите YouTube WS на странице «Настройки».",
+        );
+    }
+}
+
 /// Выполнить исправление по идентификатору действия.
 pub fn run_action(action_id: &str, ops: &ZapretOps) -> String {
     match action_id {
+        "reinstall_service" => {
+            let err = admin_error();
+            if !err.is_empty() {
+                return err;
+            }
+            let Some(strategy) = ops.pick_strategy("").cloned() else {
+                return "Стратегии не найдены — установите службу вручную на странице «Стратегии»."
+                    .to_string();
+            };
+            match ops.install_service(&strategy) {
+                Ok(message) => message,
+                Err(e) => format!("Не удалось переустановить службу: {}", e),
+            }
+        }
         "windivert" => {
             let err = admin_error();
             if !err.is_empty() {

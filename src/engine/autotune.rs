@@ -703,6 +703,13 @@ pub fn run_search(
     mut row_done: impl FnMut(&StrategyTestRow),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<AutoReport, String> {
+    if install.is_v2() {
+        return Err(
+            "Автоподбор работает только со стратегиями zapret 1.x: он перебирает параметры \
+             --dpi-desync, которых в Lua-профилях 2.x нет."
+                .to_string(),
+        );
+    }
     let plan = build_plan(install, base_name, limit)?;
     let candidates = plan.len();
     let strategies: Vec<StrategyDef> = plan

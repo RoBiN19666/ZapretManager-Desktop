@@ -313,8 +313,12 @@ fn main() {
         "Права администратора: {}",
         if sys::is_admin() { "да" } else { "нет" }
     ));
-    if let Some(note) = install.unsupported_note() {
-        log::warn(note);
+    if install.is_valid() {
+        log::info(format!(
+            "Ядро zapret: {} ({})",
+            install.core.label(),
+            install.winws_name()
+        ));
     }
     // Остатки самообновления (`*.old.exe`) убираем в фоне: их удаление не
     // должно задерживать первый кадр.

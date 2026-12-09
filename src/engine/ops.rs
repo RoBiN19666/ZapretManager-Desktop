@@ -11,13 +11,14 @@ use crate::util::{format_size, sha256_file};
 
 use super::bat;
 use super::gamefilter::GameFilterState;
-use super::install::{StrategyDef, ZapretInstall};
+use super::install::{Core, StrategyDef, ZapretInstall};
 use super::log;
 use super::process::{self, ProcResult};
 use super::secure;
 use super::service;
 use super::sys;
 use super::textfile;
+use super::youtube_ws::{WsMode, YoutubeWsState};
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeState {
@@ -26,6 +27,8 @@ pub struct RuntimeState {
     pub winws_command_line: String,
     pub winws_started_unix: Option<u64>,
     pub matched_strategy: String,
+    /// Запущенный процесс принадлежит другой папке zapret.
+    pub winws_foreign: bool,
     pub service_installed: bool,
     pub service_status: String,
     pub service_strategy: String,
@@ -33,6 +36,10 @@ pub struct RuntimeState {
     pub ipset_mode: String,
     pub ipset_lines: u64,
     pub check_updates: bool,
+    /// Ядро установки: zapret 1.x или 2.x.
+    pub core: Core,
+    /// Режим YouTube WS (только для zapret 2.x).
+    pub ws_mode: WsMode,
     /// TCP timestamps (RFC 1323): считается в фоне, чтобы не звать `netsh` в UI.
     pub tcp_timestamps: Option<bool>,
 }
@@ -150,11 +157,14 @@ impl ZapretOps {
     // ------------------------------------------------------------------
 
     pub fn get_state(&self) -> RuntimeState {
+        let ws = YoutubeWsState::load(&self.install.root);
         let mut st = RuntimeState {
             game_filter: GameFilterState::load(&self.install.root),
             check_updates: self.install.check_updates_file().is_file(),
             ipset_mode: self.get_ipset_mode(),
             ipset_lines: count_list_lines(&self.install.ipset_file()),
+            core: self.install.core,
+            ws_mode: ws.mode,
             ..Default::default()
         };
         let snap = service::query("zapret");
@@ -168,6 +178,14 @@ impl ZapretOps {
             st.winws_pid = first.0;
             st.winws_command_line = first.1.clone();
             st.matched_strategy = self.match_strategy(&first.1);
+            if !first.1.is_empty() && !self.install.root.is_empty() {
+                let root = if self.install.root.ends_with('\\') {
+                    self.install.root.clone()
+                } else {
+                    format!("{}\\", self.install.root)
+                };
+                st.winws_foreign = !first.1.to_lowercase().contains(&root.to_lowercase());
+            }
         }
         if st.matched_strategy.is_empty()
             && snap.installed
@@ -276,8 +294,8 @@ impl ZapretOps {
             format!("{}\\", self.install.root)
         }
         .to_lowercase();
-        let winws = self.install.winws_exe();
-        let winws_text = winws.to_string_lossy();
+        let bin = self.install.bin_dir();
+        let bin_text = bin.to_string_lossy();
         let mut killed = 0;
         for (pid, cmd) in procs {
             if !cmd.to_lowercase().contains(&root) {
@@ -286,7 +304,11 @@ impl ZapretOps {
             // PID мог быть переиспользован с момента снимка Toolhelp:
             // сверяем путь к exe, прежде чем завершать процесс.
             if let Some(exe) = sys::process_exe_path(pid) {
-                if !exe.to_string_lossy().eq_ignore_ascii_case(&winws_text) {
+                let belongs = exe
+                    .parent()
+                    .map(|p| p.to_string_lossy().eq_ignore_ascii_case(&bin_text))
+                    .unwrap_or(false);
+                if !belongs {
                     continue;
                 }
             }
@@ -304,12 +326,6 @@ impl ZapretOps {
 
     fn start_locked(&self, strategy: &StrategyDef) -> StartResult {
         let mut res = StartResult::default();
-        if self.install.is_zapret2() {
-            res.message = self.install.unsupported_note().unwrap_or_else(|| {
-                "Это установка zapret 2.x — менеджер запускает только zapret 1.x.".to_string()
-            });
-            return res;
-        }
         if !sys::is_admin() {
             res.message = "Запуск требует прав администратора.".to_string();
             return res;
@@ -320,7 +336,8 @@ impl ZapretOps {
         let winws = self.install.winws_exe();
         if super::paths::is_temp_path(&winws) {
             res.message = format!(
-                "winws.exe лежит во временной папке ({}). Запуск от имени администратора запрещён — перенесите zapret в постоянную папку.",
+                "{} лежит во временной папке ({}). Запуск от имени администратора запрещён — перенесите zapret в постоянную папку.",
+                self.install.winws_name(),
                 winws.to_string_lossy()
             );
             log::warn(&res.message);
@@ -357,13 +374,17 @@ impl ZapretOps {
             return res;
         }
         if !list_winws().is_empty() {
-            log::info("Останавливаю winws.exe этой установки перед запуском новой стратегии…");
+            log::info(format!(
+                "Останавливаю {} этой установки перед запуском новой стратегии…",
+                self.install.winws_name()
+            ));
             self.kill_winws();
             std::thread::sleep(Duration::from_millis(400));
             if !list_winws().is_empty() {
-                res.message =
-                    "Найден winws.exe из другой установки. Закройте его вручную и повторите."
-                        .to_string();
+                res.message = format!(
+                    "Найден {} из другой установки. Закройте его вручную и повторите.",
+                    self.install.winws_name()
+                );
                 return res;
             }
         }
@@ -388,7 +409,7 @@ impl ZapretOps {
         let mut child = match spawn_winws(&self.install.winws_exe(), &cmd, &self.install.bin_dir()) {
             Ok(c) => c,
             Err(e) => {
-                res.message = format!("Процесс winws.exe не создан: {}", e);
+                res.message = format!("Процесс {} не создан: {}", self.install.winws_name(), e);
                 log::error(&res.message);
                 return res;
             }
@@ -429,7 +450,8 @@ impl ZapretOps {
         if let Some(code) = exited_code() {
             let output = recent_output();
             res.message = format!(
-                "winws.exe завершился сразу после запуска (код {}).{}",
+                "{} завершился сразу после запуска (код {}).{}",
+                self.install.winws_name(),
                 code,
                 if output.is_empty() {
                     " Проверьте права администратора и файл WinDivert64.sys.".to_string()
@@ -444,7 +466,8 @@ impl ZapretOps {
         if let Some(code) = exited_code() {
             let output = recent_output();
             res.message = format!(
-                "winws.exe завершился через пару секунд (код {}).{}",
+                "{} завершился через пару секунд (код {}).{}",
+                self.install.winws_name(),
                 code,
                 if output.is_empty() {
                     " Проверьте WinDivert и списки.".to_string()
@@ -457,7 +480,11 @@ impl ZapretOps {
         }
         let early = recent_output();
         if early.to_lowercase().contains("error") || early.to_lowercase().contains("failed") {
-            log::warn(format!("winws.exe сообщает: {}", crate::util::shorten(&early, 400)));
+            log::warn(format!(
+                "{} сообщает: {}",
+                self.install.winws_name(),
+                crate::util::shorten(&early, 400)
+            ));
         }
 
         res.ok = true;
@@ -496,10 +523,13 @@ impl ZapretOps {
         if !list_winws().is_empty() {
             let killed = self.kill_winws();
             if killed != 0 {
-                msg.push_str("Процесс winws.exe завершён.");
-                log::ok("Процесс winws.exe завершён.");
+                msg.push_str(&format!("Процесс {} завершён.", self.install.winws_name()));
+                log::ok(format!("Процесс {} завершён.", self.install.winws_name()));
             } else if !list_winws().is_empty() {
-                msg.push_str("Остался winws.exe из другой установки — он не тронут.");
+                msg.push_str(&format!(
+                    "Остался {} из другой установки — он не тронут.",
+                    self.install.winws_name()
+                ));
             }
         }
         if msg.is_empty() {
@@ -605,11 +635,16 @@ impl ZapretOps {
         if !sys::is_admin() {
             return;
         }
+        let exe = self.install.winws_name();
+        let core = self.install.core.label();
         if service::exists("zapret") {
             service::label(
                 "zapret",
                 "Zapret — ускорение соединения (Zapret Manager)",
-                "Ускорение соединения для Discord и YouTube. Запускает winws.exe; управляется Zapret Manager.",
+                &format!(
+                    "Ускорение соединения для Discord и YouTube. Запускает {} ({}); управляется Zapret Manager.",
+                    exe, core
+                ),
             );
         }
         for name in ["WinDivert", "WinDivert14"] {
@@ -617,7 +652,10 @@ impl ZapretOps {
                 service::label(
                     name,
                     "WinDivert — драйвер ускорения соединения (Zapret Manager)",
-                    "Драйвер перехвата пакетов WinDivert, используется winws.exe для ускорения соединения.",
+                    &format!(
+                        "Драйвер перехвата пакетов WinDivert, используется {} для ускорения соединения.",
+                        exe
+                    ),
                 );
             }
         }
@@ -629,16 +667,14 @@ impl ZapretOps {
     }
 
     fn install_service_locked(&self, strategy: &StrategyDef) -> Result<String, String> {
-        if self.install.is_zapret2() {
-            return Err(self.install.unsupported_note().unwrap_or_else(|| {
-                "Это установка zapret 2.x — службой управляет только сам zapret.".to_string()
-            }));
-        }
         if !sys::is_admin() {
             return Err("Установка службы требует прав администратора.".to_string());
         }
         if !self.install.winws_exe().is_file() {
-            return Err("Файл bin\\winws.exe не найден.".to_string());
+            return Err(format!(
+                "Файл bin\\{} не найден.",
+                self.install.winws_name()
+            ));
         }
         // Служба запускается от LocalSystem: exe из временной папки или из
         // каталога, доступного на запись обычному пользователю, — не наш случай.
@@ -667,7 +703,11 @@ impl ZapretOps {
             "zapret",
             "Zapret — ускорение соединения (Zapret Manager)",
             &bin_path,
-            "Ускорение соединения для Discord и YouTube. Запускает winws.exe; управляется Zapret Manager.",
+            &format!(
+                "Ускорение соединения для Discord и YouTube. Запускает {} ({}); управляется Zapret Manager.",
+                self.install.winws_name(),
+                self.install.core.label()
+            ),
         )?;
 
         let _ = sys::reg_set_string(
@@ -1162,10 +1202,15 @@ pub fn count_list_lines(file: &Path) -> u64 {
     }
 }
 
+/// Имя процесса ядра: winws.exe (zapret 1.x) или winws2.exe (zapret 2.x).
+pub fn is_winws_process(name: &str) -> bool {
+    name.eq_ignore_ascii_case("winws.exe") || name.eq_ignore_ascii_case("winws2.exe")
+}
+
 fn list_winws() -> Vec<(u32, String)> {
     sys::list_processes()
         .into_iter()
-        .filter(|p| p.name.eq_ignore_ascii_case("winws.exe"))
+        .filter(|p| is_winws_process(&p.name))
         .map(|p| {
             let cmd = sys::process_command_line(p.pid).unwrap_or_default();
             (p.pid, cmd)
@@ -1176,7 +1221,7 @@ fn list_winws() -> Vec<(u32, String)> {
 pub fn any_winws_running() -> bool {
     sys::list_processes()
         .iter()
-        .any(|p| p.name.eq_ignore_ascii_case("winws.exe"))
+        .any(|p| is_winws_process(&p.name))
 }
 
 fn exited_code() -> Option<i32> {
