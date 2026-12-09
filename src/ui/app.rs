@@ -2011,13 +2011,9 @@ impl App {
             CornerRadius::ZERO,
             Color32::from_black_alpha(140),
         );
-        let mut go_self = false;
         let mut close = false;
-        let manager_update = self
-            .self_update
-            .as_ref()
-            .map(|i| i.ok && i.available)
-            .unwrap_or(false);
+        let mut start_updates = false;
+        let mut open_updates_page = false;
         egui::Window::new("Доступны обновления")
             .collapsible(false)
             .resizable(false)
@@ -2076,19 +2072,29 @@ impl App {
                     );
                 }
                 ui.horizontal(|ui| {
-                    if manager_update
-                        && !self.pages.update.running
-                        && w::primary(ui, &p, "Обновить менеджер").clicked()
-                    {
-                        go_self = true;
+                    if !self.pages.update.running && !self.pages.update.all_running {
+                        if w::primary(ui, &p, "Обновить").clicked() {
+                            start_updates = true;
+                        }
+                        if w::secondary(ui, &p, "Подробнее").clicked() {
+                            open_updates_page = true;
+                        }
                     }
                     if w::secondary(ui, &p, "Позже").clicked() {
                         close = true;
                     }
                 });
             });
-        if go_self {
-            self.apply_self_update();
+        if start_updates || open_updates_page {
+            let key = Self::update_notice_key(&items);
+            self.ini.set("UpdateNoticeDismissed", &key);
+            let _ = self.ini.save();
+            self.update_notice_shown = true;
+            self.update_notice_open = false;
+            self.page = Page::Update;
+            if start_updates {
+                self.start_all_updates();
+            }
         }
         if close {
             let key = Self::update_notice_key(&items);
