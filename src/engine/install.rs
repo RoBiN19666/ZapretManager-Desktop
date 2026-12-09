@@ -208,14 +208,31 @@ impl ZapretInstall {
         }
     }
 
+    /// Служебный каталог рядом с установкой: резервная копия обновления,
+    /// staging-папка (`.name.update-…`) или старый exe-каталог. Это не копия
+    /// zapret для переключения, хотя внутри тоже лежат `service.bat` и `bin`.
+    pub fn is_service_dir(path: &Path) -> bool {
+        let Some(name) = path.file_name() else {
+            return true;
+        };
+        let lower = name.to_string_lossy().to_lowercase();
+        lower.starts_with('.')
+            || lower.contains("_backup_")
+            || lower.contains("backup")
+            || lower.ends_with(".old")
+            || lower.contains(".update-")
+            || lower.contains(".installing-")
+            || lower.contains(".broken-")
+    }
+
     /// Принять саму папку zapret или её родителя с единственной установкой внутри.
     pub fn resolve_valid_dir(dir: &Path) -> Option<PathBuf> {
-        if Self::looks_valid(dir) {
+        if !Self::is_service_dir(dir) && Self::looks_valid(dir) {
             return Some(dir.to_path_buf());
         }
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
-            if path.is_dir() && Self::looks_valid(&path) {
+            if !Self::is_service_dir(&path) && path.is_dir() && Self::looks_valid(&path) {
                 return Some(path);
             }
         }
@@ -303,11 +320,11 @@ impl ZapretInstall {
         if let Ok(entries) = std::fs::read_dir(&exe_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_dir() {
+                if p.is_dir() && !Self::is_service_dir(&p) {
                     candidates.push(p.to_string_lossy().to_string());
                     if let Ok(inner) = std::fs::read_dir(&p) {
                         for e2 in inner.flatten() {
-                            if e2.path().is_dir() {
+                            if e2.path().is_dir() && !Self::is_service_dir(&e2.path()) {
                                 candidates.push(e2.path().to_string_lossy().to_string());
                             }
                         }
@@ -536,7 +553,10 @@ impl InstalledCopy {
 pub fn installed_copies(current_root: &str) -> Vec<InstalledCopy> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push = |path: &Path| {
-        if path.is_dir() && ZapretInstall::looks_valid(path) {
+        if path.is_dir()
+            && !ZapretInstall::is_service_dir(path)
+            && ZapretInstall::looks_valid(path)
+        {
             dirs.push(path.to_path_buf());
         }
     };
@@ -882,6 +902,23 @@ mod tests {
             .unwrap();
             std::fs::write(dir.join("bin").join(exe), b"MZ").unwrap();
         }
+        // Резервная копия обновления — тоже валидная папка zapret, но это не
+        // установленная копия для переключения: её в списке быть не должно.
+        let backup = base.join("zapret-discord-youtube-1.10.4_backup_2.0.0_20261209-120000_1_0");
+        std::fs::create_dir_all(backup.join("bin")).unwrap();
+        std::fs::write(
+            backup.join("service.bat"),
+            "set \"LOCAL_VERSION=1.10.4\"\r\nsc create zapret binPath= \"%BIN_PATH%winws.exe\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(backup.join("bin").join("winws.exe"), b"MZ").unwrap();
+        assert!(ZapretInstall::is_service_dir(&backup));
+        assert!(ZapretInstall::is_service_dir(Path::new(r"C:\x\.zapret.update-2.0.0-1")));
+        assert!(ZapretInstall::is_service_dir(Path::new(r"C:\x\zapret.old")));
+        assert!(!ZapretInstall::is_service_dir(Path::new(
+            r"C:\x\zapret-discord-youtube-2.0.0"
+        )));
+
         let current = ZapretInstall::new(&v1.to_string_lossy());
         let copies = installed_copies(&current.root);
         // На реальной машине рядом могут быть и другие копии (Program Files):
