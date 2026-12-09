@@ -1322,6 +1322,23 @@ pub fn install_fresh(
     if let Some(reason) = release.unsupported_reason() {
         return Err(format!("Установка отменена: {}", reason));
     }
+    // Версия уже распакована рядом — переиспользуем без скачивания.
+    if !release.tag.is_empty() {
+        let candidate = parent_dir.join(format!(
+            "zapret-discord-youtube-{}",
+            release.tag
+        ));
+        if ZapretInstall::looks_valid(&candidate) {
+            let existing = ZapretInstall::new(&candidate.to_string_lossy());
+            if existing.is_valid() {
+                log::info(format!(
+                    "Версия {} уже установлена: {}",
+                    release.tag, existing.root
+                ));
+                return Ok(existing);
+            }
+        }
+    }
     let url = release
         .zip_url()
         .ok_or_else(|| "В релизе нет zip-архива.".to_string())?;

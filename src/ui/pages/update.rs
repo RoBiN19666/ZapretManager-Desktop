@@ -718,7 +718,12 @@ impl App {
             }
         });
 
+        let mut side_by_side = self.pages.update.side_by_side;
+        let mut version_switch: Option<String> = None;
+        let mut version_install: Option<(String, bool)> = None;
+        let versions_busy = self.pages.update.running || self.pages.update.all_running;
         w::card(ui, &p, "Версия zapret (сборки Flowseal)", |ui| {
+            let busy = versions_busy;
             w::small(
                 ui,
                 &p,
@@ -776,16 +781,70 @@ impl App {
                         let _ = tx.send(Msg::Releases(result));
                     });
                 }
-                let can_install = selected_tag.is_some();
-                if ui
-                    .add_enabled(can_install, egui::Button::new("Установить версию"))
-                    .clicked()
+            });
+            ui.add_space(6.0);
+            let selected_copy = selected_tag.as_ref().and_then(|tag| {
+                self.pages
+                    .update
+                    .copies
+                    .iter()
+                    .find(|c| c.version.eq_ignore_ascii_case(tag))
+                    .cloned()
+            });
+            if let Some(copy) = &selected_copy {
+                let is_current = copy.root.eq_ignore_ascii_case(&self.install.root);
+                ui.label(
+                    RichText::new(if is_current {
+                        format!("{} — уже установлена (текущая).", copy.label())
+                    } else {
+                        format!("{} уже установлена: {}", copy.label(), copy.root)
+                    })
+                    .size(11.5)
+                    .color(if is_current { p.text_muted } else { p.success }),
+                );
+                if !is_current
+                    && ui
+                        .add_enabled(!busy, egui::Button::new("Переключиться"))
+                        .clicked()
                 {
-                    if let Some(tag) = selected_tag.clone() {
-                        self.install_by_tag(tag);
+                    version_switch = Some(copy.root.clone());
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Если версии нет на диске:")
+                            .size(11.5)
+                            .color(p.text_dim),
+                    );
+                    if w::mode_button(ui, &p, "Рядом (не заменять)", side_by_side).clicked() {
+                        side_by_side = true;
+                    }
+                    if w::mode_button(ui, &p, "Заменить текущую", !side_by_side).clicked() {
+                        side_by_side = false;
+                    }
+                });
+                ui.add_space(4.0);
+                if let Some(tag) = selected_tag.clone() {
+                    let label = if side_by_side {
+                        "Установить рядом"
+                    } else {
+                        let older = !self.install.version.is_empty()
+                            && crate::util::version_cmp(&tag, &self.install.version)
+                                == std::cmp::Ordering::Less;
+                        if older {
+                            "Откатиться (заменить текущую)"
+                        } else {
+                            "Обновить текущую"
+                        }
+                    };
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(label))
+                        .clicked()
+                    {
+                        version_install = Some((tag, side_by_side));
                     }
                 }
-            });
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Или тег вручную:").size(12.0).color(p.text_dim));
@@ -811,7 +870,7 @@ impl App {
                     } else if tag.eq_ignore_ascii_case(&self.install.version) {
                         self.notify("Эта версия уже установлена.", LogLevel::Warn);
                     } else {
-                        self.install_by_tag(tag);
+                        self.install_by_tag(tag, side_by_side);
                     }
                 }
             });
@@ -819,6 +878,14 @@ impl App {
                 w::muted(ui, &p, &self.pages.update.hint);
             }
         });
+
+        self.pages.update.side_by_side = side_by_side;
+        if let Some(root) = version_switch {
+            self.switch_zapret_copy(root);
+        }
+        if let Some((tag, side)) = version_install {
+            self.install_by_tag(tag, side);
+        }
 
         w::card(ui, &p, "Параметры", |ui| {
             let mut check = self.ini.get_bool("CheckUpdatesOnStartup", true);
@@ -947,7 +1014,7 @@ impl App {
         }
     }
 
-    fn install_by_tag(&mut self, tag: String) {
+    fn install_by_tag(&mut self, tag: String, side_by_side: bool) {
         let current = self.install.version.clone();
         // Ручной тег тоже проверяем: 2.x и prerelease не ставим.
         let probe = update::Release {
@@ -958,41 +1025,130 @@ impl App {
             self.notify(format!("Не устанавливаю: {}", reason), LogLevel::Warn);
             return;
         }
+        // Версия уже лежит на диске — предлагаем переключиться, а не качать.
+        self.refresh_zapret_copies();
+        if let Some(copy) = self
+            .pages
+            .update
+            .copies
+            .iter()
+            .find(|c| c.version.eq_ignore_ascii_case(&tag))
+            .cloned()
+        {
+            if copy.root.eq_ignore_ascii_case(&self.install.root) {
+                self.notify(format!("Версия {} — текущая.", tag), LogLevel::Info);
+            } else {
+                self.confirm(
+                    "Версия уже установлена",
+                    &format!(
+                        "На диске уже есть {} в папке {}.\n\nПереключиться на неё без скачивания?",
+                        copy.label(),
+                        copy.root
+                    ),
+                    "Переключиться",
+                    false,
+                    move |app| app.switch_zapret_copy(copy.root.clone()),
+                );
+            }
+            return;
+        }
         let older = !current.is_empty()
             && crate::util::version_cmp(&tag, &current) == std::cmp::Ordering::Less;
-        self.confirm(
-            if older {
-                "Откатиться на версию?"
-            } else {
-                "Установить версию?"
-            },
-            &format!(
-                "Будет скачана и установлена сборка {} с официального репозитория Flowseal{}. Ваши списки, IP-лист и настройки сохраняются, ускорение на время установки останавливается.",
-                tag,
+        if side_by_side {
+            self.confirm(
+                "Установить версию рядом?",
+                &format!(
+                    "Сборка {} будет скачана и установлена отдельной папкой рядом с текущей ({}).\n\nТекущая версия не меняется, менеджер переключится на новую. Списки, IP-лист и настройки сохраняются.",
+                    tag, self.install.root
+                ),
+                "Установить рядом",
+                false,
+                move |app| app.install_side_by_side_tag(tag.clone()),
+            );
+        } else {
+            self.confirm(
                 if older {
-                    format!(" (это более старая версия, чем установленная {})", current)
+                    "Откатиться на версию?"
                 } else {
-                    String::new()
+                    "Обновить zapret?"
+                },
+                &format!(
+                    "Будет скачана и установлена сборка {} в текущую папку ({}). Списки, IP-лист и настройки сохраняются, ускорение на время установки останавливается.{}",
+                    tag,
+                    self.install.root,
+                    if older {
+                        format!("\n\nЭто более старая версия, чем установленная {}.", current)
+                    } else {
+                        String::new()
+                    }
+                ),
+                if older { "Откатиться" } else { "Обновить" },
+                false,
+                move |app| app.update_current_by_tag(tag.clone()),
+            );
+        }
+    }
+
+    /// Скачать версию и поставить её отдельной папкой рядом с текущей.
+    fn install_side_by_side_tag(&mut self, tag: String) {
+        let Some(parent) = std::path::Path::new(&self.install.root)
+            .parent()
+            .map(|p| p.to_path_buf())
+        else {
+            self.notify(
+                "Сначала укажите папку zapret — рядом с чем ставить новую версию.",
+                LogLevel::Error,
+            );
+            return;
+        };
+        let expected = parent.join(format!("zapret-discord-youtube-{}", tag));
+        if expected.exists() {
+            self.notify(
+                format!(
+                    "Папка {} уже существует — выберите её в «Копиях zapret на диске» и нажмите «Переключиться».",
+                    expected.display()
+                ),
+                LogLevel::Warn,
+            );
+            return;
+        }
+        self.pages.update.running = true;
+        self.pages.update.progress = 0;
+        self.pages.update.stage = format!("Установка {} рядом с текущей…", tag);
+        self.spawn_bg(move |tx| {
+            let tx2 = tx.clone();
+            let result = update::release_by_tag(update::ZAPRET_REPO, &tag).and_then(|rel| {
+                update::install_fresh(&rel, &parent, |percent, stage| {
+                    let _ = tx2.send(Msg::Progress("update", percent, stage.to_string()));
+                })
+            });
+            match result {
+                Ok(install) => {
+                    let message = format!("Версия {} установлена рядом: {}", tag, install.root);
+                    let _ = tx.send(Msg::Installed(Box::new(install)));
+                    let _ = tx.send(Msg::UpdateDone(Ok(message)));
                 }
-            ),
-            "Установить",
-            false,
-            move |app| {
-                let install = app.install.clone();
-                let options = app.pages.update.options.clone();
-                let tag = tag.clone();
-                app.pages.update.running = true;
-                app.spawn_bg(move |tx| {
-                    let tx2 = tx.clone();
-                    let result = update::release_by_tag(update::ZAPRET_REPO, &tag).and_then(|rel| {
-                        update::update_now(&install, &rel, &options, |percent, stage| {
-                            let _ = tx2.send(Msg::Progress("update", percent, stage.to_string()));
-                        })
-                    });
-                    let _ = tx.send(Msg::UpdateDone(result));
-                });
-            },
-        );
+                Err(e) => {
+                    let _ = tx.send(Msg::UpdateDone(Err(e)));
+                }
+            }
+        });
+    }
+
+    /// Скачать версию и заменить ею текущую папку.
+    fn update_current_by_tag(&mut self, tag: String) {
+        let install = self.install.clone();
+        let options = self.pages.update.options.clone();
+        self.pages.update.running = true;
+        self.spawn_bg(move |tx| {
+            let tx2 = tx.clone();
+            let result = update::release_by_tag(update::ZAPRET_REPO, &tag).and_then(|rel| {
+                update::update_now(&install, &rel, &options, |percent, stage| {
+                    let _ = tx2.send(Msg::Progress("update", percent, stage.to_string()));
+                })
+            });
+            let _ = tx.send(Msg::UpdateDone(result));
+        });
     }
 
     pub(crate) fn fresh_install(&mut self, parent: std::path::PathBuf) {

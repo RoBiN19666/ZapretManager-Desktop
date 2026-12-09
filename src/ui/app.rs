@@ -510,6 +510,8 @@ pub struct UpdatePageState {
     /// Установленные копии zapret для переключения между версиями.
     pub copies: Vec<crate::engine::install::InstalledCopy>,
     pub copies_at: Option<Instant>,
+    /// Ставить выбранную версию рядом с текущей, а не заменять её.
+    pub side_by_side: bool,
 }
 
 impl Default for UpdatePageState {
@@ -529,6 +531,7 @@ impl Default for UpdatePageState {
             all_self: false,
             copies: Vec::new(),
             copies_at: None,
+            side_by_side: true,
         }
     }
 }
