@@ -814,8 +814,10 @@ mod tests {
         let current = ZapretInstall::new(&v1.to_string_lossy());
         let copies = installed_copies(&current.root);
         // На реальной машине рядом могут быть и другие копии (Program Files):
-        // проверяем те, что лежат в нашем тестовом каталоге.
-        let base_key = base.to_string_lossy().to_lowercase();
+        // проверяем те, что лежат в нашем тестовом каталоге. Путь сравниваем
+        // канонизированным: %TEMP% на CI — это junction, и корни копий
+        // возвращаются уже в длинной форме.
+        let base_key = paths::normalize_root(&base.to_string_lossy()).to_lowercase();
         let ours: Vec<_> = copies
             .iter()
             .filter(|c| c.root.to_lowercase().starts_with(&base_key))
