@@ -340,6 +340,7 @@ impl App {
                 .map(|r| r.eq_ignore_ascii_case(&root))
                 .unwrap_or(false);
         let strategy = snap.strategy.clone();
+        let service_running = snap.status == "работает";
         let is_current = root.eq_ignore_ascii_case(&self.install.root);
         let mut body = format!(
             "Папка «{}» будет переименована в «{}».",
@@ -350,7 +351,7 @@ impl App {
         }
         body.push_str("\n\nПуть в настройках обновится автоматически.");
         let action = move |app: &mut App| {
-            app.start_rename_zapret_folder(root, version, service_here, strategy);
+            app.start_rename_zapret_folder(root, version, service_here, service_running, strategy);
         };
         if is_current {
             self.confirm("Переименовать папку zapret?", &body, "Переименовать", false, action);
@@ -388,6 +389,7 @@ impl App {
             self.install.root.clone(),
             self.install.version.clone(),
             service_here,
+            snap.status == "работает",
             snap.strategy.clone(),
         );
     }
@@ -399,6 +401,7 @@ impl App {
         root: String,
         version: String,
         service_here: bool,
+        service_running: bool,
         strategy: String,
     ) {
         self.spawn_bg(move |tx| {
@@ -420,7 +423,15 @@ impl App {
                             .cloned()
                             .or_else(|| install.default_strategy().cloned());
                         match target.map(|s| ops2.install_service(&s)) {
-                            Some(Ok(text)) => message.push_str(&format!(" {}", text)),
+                            Some(Ok(text)) => {
+                                message.push_str(&format!(" {}", text));
+                                // Служба была остановлена пользователем — не
+                                // запускаем её самовольно после переименования.
+                                if !service_running {
+                                    let _ = crate::engine::service::stop("zapret");
+                                    message.push_str(" Служба остановлена (как была).");
+                                }
+                            }
                             Some(Err(e)) => message.push_str(&format!(
                                 " Служба не переустановлена: {}",
                                 e
@@ -434,6 +445,10 @@ impl App {
                     let _ = tx.send(crate::ui::app::Msg::Notify(message, LogLevel::Ok));
                 }
                 Err(e) => {
+                    // Служба была остановлена ради переименования — вернуть.
+                    if service_here && service_running {
+                        let _ = crate::engine::service::start("zapret");
+                    }
                     let _ = tx.send(crate::ui::app::Msg::Notify(
                         format!("Переименование не выполнено: {}", e),
                         LogLevel::Warn,
