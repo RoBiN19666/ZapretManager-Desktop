@@ -505,6 +505,9 @@ pub struct UpdatePageState {
     pub all_running: bool,
     pub all_pending: u8,
     pub all_self: bool,
+    /// Установленные копии zapret для переключения между версиями.
+    pub copies: Vec<crate::engine::install::InstalledCopy>,
+    pub copies_at: Option<Instant>,
 }
 
 impl Default for UpdatePageState {
@@ -522,6 +525,8 @@ impl Default for UpdatePageState {
             all_running: false,
             all_pending: 0,
             all_self: false,
+            copies: Vec::new(),
+            copies_at: None,
         }
     }
 }
@@ -1825,6 +1830,19 @@ impl App {
                             self.install.rescan();
                             self.refresh_state(true);
                             crate::engine::update::invalidate_cache();
+                            // Результат проверки обновлений относился к прежней
+                            // версии. Без сброса окно «Доступны обновления» и
+                            // карточка версий продолжали предлагать только что
+                            // установленную версию.
+                            if let Some(st) = self.update_state.as_mut() {
+                                st.local_version = self.install.version.clone();
+                                st.remote_version = self.install.version.clone();
+                                st.update_available = false;
+                                st.local_unknown = self.install.version.is_empty();
+                                st.release = None;
+                            }
+                            self.update_notice_open = false;
+                            self.pages.update.copies_at = None;
                         }
                         Err(e) => {
                             self.notify(format!("Ошибка обновления: {}", e), LogLevel::Error);

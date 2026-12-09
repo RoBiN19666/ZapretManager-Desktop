@@ -506,6 +506,108 @@ impl ZapretInstall {
     }
 }
 
+/// Найденная на диске копия zapret (для переключения между версиями).
+#[derive(Debug, Clone)]
+pub struct InstalledCopy {
+    pub root: String,
+    pub version: String,
+    pub core: Core,
+}
+
+impl InstalledCopy {
+    /// Короткое описание для интерфейса: `2.0.0 · zapret 2.x`.
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {}",
+            if self.version.is_empty() {
+                "версия ?"
+            } else {
+                &self.version
+            },
+            self.core.label()
+        )
+    }
+}
+
+/// Найти установленные копии zapret: текущая, соседние папки и стандартные места.
+///
+/// Нужно, чтобы переключаться между уже распакованными версиями, а не качать
+/// одну и ту же заново.
+pub fn installed_copies(current_root: &str) -> Vec<InstalledCopy> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |path: &Path| {
+        if path.is_dir() && ZapretInstall::looks_valid(path) {
+            dirs.push(path.to_path_buf());
+        }
+    };
+
+    let current = Path::new(current_root);
+    if !current_root.is_empty() {
+        push(current);
+    }
+    // Соседние папки: рядом обычно лежат zapret-discord-youtube-1.10.4 и -2.0.0.
+    if let Some(parent) = current.parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                push(&entry.path());
+            }
+        }
+    }
+
+    let mut base_candidates: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "LOCALAPPDATA", "APPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            base_candidates.push(Path::new(&base).join("ZapretManager").join("Zapret"));
+            base_candidates.push(Path::new(&base).join("ZapretManager").join("zapret"));
+        }
+    }
+    base_candidates.push(PathBuf::from(r"C:\Zapret"));
+    base_candidates.push(PathBuf::from(r"C:\zapret"));
+    let exe_dir = paths::exe_dir();
+    base_candidates.push(exe_dir.clone());
+    for base in base_candidates {
+        if let Some(dir) = ZapretInstall::resolve_valid_dir(&base) {
+            push(&dir);
+        }
+    }
+    // Подпапки рядом с exe менеджера.
+    if let Ok(entries) = std::fs::read_dir(&exe_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                push(&path);
+            }
+        }
+    }
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut copies: Vec<InstalledCopy> = Vec::new();
+    for dir in dirs {
+        let key = paths::normalize_root(&dir.to_string_lossy()).to_lowercase();
+        if seen.iter().any(|s| s == &key) {
+            continue;
+        }
+        seen.push(key);
+        let inst = ZapretInstall::new(&dir.to_string_lossy());
+        if !inst.is_valid() {
+            continue;
+        }
+        copies.push(InstalledCopy {
+            root: inst.root.clone(),
+            version: inst.version.clone(),
+            core: inst.core,
+        });
+        if copies.len() >= 12 {
+            break;
+        }
+    }
+    copies.sort_by(|a, b| {
+        crate::util::version_cmp(&b.version, &a.version)
+            .then_with(|| a.root.to_lowercase().cmp(&b.root.to_lowercase()))
+    });
+    copies
+}
+
 /// Версия из имени папки: `...\zapret-discord-youtube-2.0.0-rc` → `2.0.0-rc`.
 fn version_from_folder(root: &str) -> Option<String> {
     let lower = root.to_lowercase();
@@ -683,6 +785,46 @@ mod tests {
         assert_eq!(v1.core, Core::V1);
         assert_eq!(v1.strategies.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_installed_copies_next_to_current() {
+        let base = std::env::temp_dir().join(format!(
+            "zapret-copies-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let v1 = base.join("zapret-discord-youtube-1.10.4");
+        let v2 = base.join("zapret-discord-youtube-2.0.0");
+        for (dir, ver, exe) in [
+            (&v1, "1.10.4", "winws.exe"),
+            (&v2, "2.0.0", "winws2.exe"),
+        ] {
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(
+                dir.join("service.bat"),
+                format!(
+                    "set \"LOCAL_VERSION={}\"\r\nsc create zapret binPath= \"%BIN_PATH%{}\"\r\n",
+                    ver, exe
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("bin").join(exe), b"MZ").unwrap();
+        }
+        let current = ZapretInstall::new(&v1.to_string_lossy());
+        let copies = installed_copies(&current.root);
+        // На реальной машине рядом могут быть и другие копии (Program Files):
+        // проверяем те, что лежат в нашем тестовом каталоге.
+        let base_key = base.to_string_lossy().to_lowercase();
+        let ours: Vec<_> = copies
+            .iter()
+            .filter(|c| c.root.to_lowercase().starts_with(&base_key))
+            .collect();
+        assert_eq!(ours.len(), 2, "должны найтись обе копии: {:?}", copies);
+        assert_eq!(ours[0].version, "2.0.0", "сортировка по версии сверху");
+        assert_eq!(ours[1].version, "1.10.4");
+        assert!(ours.iter().any(|c| c.root.eq_ignore_ascii_case(&current.root)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

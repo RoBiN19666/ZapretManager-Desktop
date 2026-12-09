@@ -4,6 +4,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::engine::log::LogLevel;
 use crate::engine::update::{self, UpdateOptions};
+use crate::engine::{log, ops};
 
 use crate::ui::app::{App, Msg};
 use crate::ui::widgets as w;
@@ -87,6 +88,8 @@ impl App {
         let mut do_tg = false;
         let mut check_all = false;
         let mut update_all = false;
+        let mut switch_to: Option<String> = None;
+        let mut clean_backups = false;
 
         w::card(ui, &p, "Установленные версии", |ui| {
             w::small(
@@ -164,6 +167,59 @@ impl App {
             ) {
                 do_tg = true;
             }
+            // Копии zapret на диске: переключение без повторного скачивания.
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(
+                RichText::new("Копии zapret на диске")
+                    .size(12.5)
+                    .color(p.text_dim),
+            );
+            if self.pages.update.copies.is_empty() {
+                w::muted(ui, &p, "Другие копии не найдены.");
+            }
+            for copy in &self.pages.update.copies {
+                let is_current = copy.root.eq_ignore_ascii_case(&self.install.root);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(copy.label())
+                            .size(12.0)
+                            .color(if is_current { p.success } else { p.text }),
+                    );
+                    ui.label(
+                        RichText::new(&copy.root)
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                    if is_current {
+                        w::muted(ui, &p, "текущая");
+                    } else if ui
+                        .add_enabled(!busy, egui::Button::new("Переключиться"))
+                        .clicked()
+                    {
+                        switch_to = Some(copy.root.clone());
+                    }
+                });
+            }
+            let backup_count = ops::backups(&self.install.root).len();
+            if backup_count > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Резервных копий обновления: {}",
+                            backup_count
+                        ))
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Очистить старые"))
+                        .clicked()
+                    {
+                        clean_backups = true;
+                    }
+                });
+            }
             ui.add_space(8.0);
             if self.pages.update.all_running {
                 w::progress_bar(ui, &p, self.pages.update.progress as f32 / 100.0);
@@ -217,10 +273,69 @@ impl App {
         if update_all {
             self.start_all_updates();
         }
+        if let Some(root) = switch_to {
+            self.switch_zapret_copy(root);
+        }
+        if clean_backups {
+            let root = self.install.root.clone();
+            self.spawn_bg(move |tx| {
+                let (freed, removed) = ops::prune_backups(&root, 1);
+                let message = if removed == 0 {
+                    "Лишних резервных копий нет.".to_string()
+                } else {
+                    format!(
+                        "Удалено резервных копий: {}, освобождено {}.",
+                        removed,
+                        crate::util::format_size(freed)
+                    )
+                };
+                let _ = tx.send(crate::ui::app::Msg::Notify(message, LogLevel::Ok));
+            });
+            self.pages.update.copies_at = None;
+        }
+    }
+
+    /// Переключить менеджер на другую уже установленную копию zapret.
+    fn switch_zapret_copy(&mut self, root: String) {
+        if root.eq_ignore_ascii_case(&self.install.root) {
+            return;
+        }
+        let old = self.install.root.clone();
+        self.set_root(&root);
+        self.refresh_zapret_copies();
+        // Версия установки изменилась — старый результат проверки обновлений
+        // больше не актуален.
+        self.update_state = None;
+        let mut message = format!("Переключились на «{}».", self.install.root);
+        if self.ops.service_points_elsewhere() || self.ops.service_path_missing() {
+            message.push_str(
+                " Служба zapret осталась от прежней папки — переустановите её на странице «Обзор».",
+            );
+        }
+        if old.to_lowercase() != self.install.root.to_lowercase() {
+            log::info(format!("Смена копии zapret: {} → {}", old, self.install.root));
+        }
+        self.notify(message, LogLevel::Ok);
+        self.check_updates();
+    }
+
+    pub(crate) fn refresh_zapret_copies(&mut self) {
+        self.pages.update.copies =
+            crate::engine::install::installed_copies(&self.install.root);
+        self.pages.update.copies_at = Some(std::time::Instant::now());
     }
 
     pub(crate) fn page_update(&mut self, ui: &mut Ui) {
         let p = self.p;
+        let stale = self
+            .pages
+            .update
+            .copies_at
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(10))
+            .unwrap_or(true);
+        if stale {
+            self.refresh_zapret_copies();
+        }
 
         self.versions_card(ui);
 
@@ -488,6 +603,29 @@ impl App {
     }
 
     pub(crate) fn install_update(&mut self, release: update::Release, options: UpdateOptions) {
+        // Такая версия уже может лежать рядом — тогда предлагаем переключиться
+        // на неё вместо повторного скачивания и новой резервной копии.
+        let existing = crate::engine::install::installed_copies(&self.install.root)
+            .into_iter()
+            .find(|c| {
+                c.version.eq_ignore_ascii_case(&release.tag)
+                    && c.core == release.core()
+                    && !c.root.eq_ignore_ascii_case(&self.install.root)
+            });
+        if let Some(copy) = existing {
+            self.confirm(
+                "Версия уже установлена",
+                &format!(
+                    "На диске уже есть {} в папке {}.\n\nПереключиться на неё без скачивания? «Отмена» — ничего не менять.",
+                    copy.label(),
+                    copy.root
+                ),
+                "Переключиться",
+                false,
+                move |app| app.switch_zapret_copy(copy.root.clone()),
+            );
+            return;
+        }
         let install = self.install.clone();
         self.pages.update.running = true;
         self.pages.update.progress = 0;

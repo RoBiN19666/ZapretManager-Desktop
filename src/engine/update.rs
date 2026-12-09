@@ -382,10 +382,11 @@ pub fn check_update(local_version: &str, force: bool) -> UpdateCheckResult {
     if !force {
         if let Ok(cache) = CHECK_CACHE.lock() {
             if let Some(last) = cache.as_ref() {
-                if last
-                    .checked_at
-                    .map(|t| t.elapsed() < Duration::from_secs(300))
-                    .unwrap_or(false)
+                if last.local_version == local_version
+                    && last
+                        .checked_at
+                        .map(|t| t.elapsed() < Duration::from_secs(300))
+                        .unwrap_or(false)
                 {
                     return last.clone();
                 }
@@ -1090,6 +1091,22 @@ pub fn update_now(
     if !install.is_valid() {
         return Err("Папка zapret не найдена или повреждена.".to_string());
     }
+    // Эта версия уже установлена: не качаем архив заново и не плодим
+    // резервные копии. Достаточно перечитать установку.
+    if !release.tag.is_empty()
+        && crate::util::version_cmp(&install.version, &release.tag)
+            == std::cmp::Ordering::Equal
+        && install.core == release.core()
+    {
+        log::info(format!(
+            "Обновление zapret {}: версия уже установлена, скачивание не требуется.",
+            release.tag
+        ));
+        return Ok(format!(
+            "Версия {} уже установлена в {}. Скачивание не требуется.",
+            release.tag, install.root
+        ));
+    }
     let url = release
         .zip_url()
         .ok_or_else(|| "В релизе нет zip-архива.".to_string())?;
@@ -1258,7 +1275,9 @@ pub fn update_now(
     }
 
     let _ = std::fs::remove_dir_all(&work);
-    let (freed, removed) = ops::prune_backups(&install.root, 2);
+    // Держим только одну резервную копию — последнюю. Иначе после серии
+    // обновлений рядом с zapret копятся десятки тяжёлых папок.
+    let (freed, removed) = ops::prune_backups(&install.root, 1);
 
     let mut summary = format!("Обновлено до версии {}.", release.tag);
     if core_changed {
@@ -1892,6 +1911,37 @@ mod tests {
         assert!(stable_v1.is_supported());
         assert!(stable_v1.unsupported_reason().is_none());
         assert!(stable_v1.zip_url().is_some());
+    }
+
+    /// Уже установленная версия не скачивается и не создаёт новую копию.
+    #[test]
+    fn same_version_update_is_noop() {
+        let root = std::env::temp_dir().join(format!(
+            "zm-same-version-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(
+            root.join("service.bat"),
+            "set \"LOCAL_VERSION=2.0.0\"\r\nsc create zapret binPath= \"%BIN_PATH%winws2.exe\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("bin").join("winws2.exe"), b"MZ").unwrap();
+        let install = ZapretInstall::new(&root.to_string_lossy());
+        let release = Release {
+            tag: "2.0.0".to_string(),
+            prerelease: false,
+            ..Default::default()
+        };
+        let message = update_now(&install, &release, &UpdateOptions::default(), |_, _| {})
+            .expect("версия уже установлена");
+        assert!(
+            message.contains("уже установлена"),
+            "неожиданное сообщение: {}",
+            message
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
