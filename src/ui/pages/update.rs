@@ -92,6 +92,7 @@ impl App {
         let mut switch_to: Option<String> = None;
         let mut rename_copy: Option<(String, String)> = None;
         let mut clean_backups = false;
+        let mut add_copy_folder = false;
 
         w::card(ui, &p, "Установленные версии", |ui| {
             w::small(
@@ -172,11 +173,19 @@ impl App {
             // Копии zapret на диске: переключение без повторного скачивания.
             ui.add_space(10.0);
             ui.separator();
-            ui.label(
-                RichText::new("Копии zapret на диске")
-                    .size(12.5)
-                    .color(p.text_dim),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Копии zapret на диске")
+                        .size(12.5)
+                        .color(p.text_dim),
+                );
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Добавить папку…"))
+                    .clicked()
+                {
+                    add_copy_folder = true;
+                }
+            });
             if self.pages.update.copies.is_empty() {
                 w::muted(ui, &p, "Другие копии не найдены.");
             }
@@ -314,6 +323,22 @@ impl App {
         }
         if let Some((root, version)) = rename_copy {
             self.rename_zapret_folder(root, version);
+        }
+        if add_copy_folder {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Выберите папку zapret (где лежит service.bat)")
+                .pick_folder()
+            {
+                match crate::engine::install::ZapretInstall::resolve_valid_dir(&dir) {
+                    Some(valid) => {
+                        self.switch_zapret_copy(valid.to_string_lossy().to_string());
+                    }
+                    None => self.notify(
+                        "В выбранной папке нет service.bat и bin\\winws.exe / bin\\winws2.exe.",
+                        LogLevel::Error,
+                    ),
+                }
+            }
         }
     }
 
@@ -464,6 +489,13 @@ impl App {
             return;
         }
         let old = self.install.root.clone();
+        // Служба была установлена из старой копии? Тогда после переключения
+        // предложим переустановить её на новую — иначе автозапуск останется
+        // на прежней версии.
+        let service_old = crate::engine::service::query("zapret").installed
+            && crate::engine::install::ZapretInstall::service_root_from_registry()
+                .map(|r| r.eq_ignore_ascii_case(&old))
+                .unwrap_or(false);
         self.set_root(&root);
         self.refresh_zapret_copies();
         // Версия установки изменилась — старый результат проверки обновлений
@@ -479,12 +511,50 @@ impl App {
             log::info(format!("Смена копии zapret: {} → {}", old, self.install.root));
         }
         self.notify(message, LogLevel::Ok);
+        if service_old {
+            if let Some(strategy) = self.pick_strategy() {
+                self.confirm(
+                    "Переустановить службу?",
+                    &format!(
+                        "Служба zapret запускает прежнюю копию. Переустановить её на «{}» со стратегией «{}»?",
+                        self.install.root, strategy.name
+                    ),
+                    "Переустановить",
+                    false,
+                    move |app| app.install_service(strategy.clone()),
+                );
+            }
+        }
         self.check_updates();
     }
 
     pub(crate) fn refresh_zapret_copies(&mut self) {
-        self.pages.update.copies =
-            crate::engine::install::installed_copies(&self.install.root);
+        let mut copies = crate::engine::install::installed_copies(&self.install.root);
+        // Плюс папки, которые пользователь уже выбирал вручную (могут быть на
+        // другом диске и не попадать в автопоиск).
+        for known in self.ini.get("KnownRoots", "").split(';') {
+            let known = known.trim();
+            if known.is_empty()
+                || copies
+                    .iter()
+                    .any(|c| c.root.eq_ignore_ascii_case(known))
+            {
+                continue;
+            }
+            let inst = crate::engine::install::ZapretInstall::new(known);
+            if inst.is_valid() {
+                copies.push(crate::engine::install::InstalledCopy {
+                    root: inst.root.clone(),
+                    version: inst.version.clone(),
+                    core: inst.core,
+                });
+            }
+        }
+        copies.sort_by(|a, b| {
+            crate::util::version_cmp(&b.version, &a.version)
+                .then_with(|| a.root.to_lowercase().cmp(&b.root.to_lowercase()))
+        });
+        self.pages.update.copies = copies;
         self.pages.update.copies_at = Some(std::time::Instant::now());
     }
 
@@ -768,13 +838,18 @@ impl App {
     pub(crate) fn install_update(&mut self, release: update::Release, options: UpdateOptions) {
         // Такая версия уже может лежать рядом — тогда предлагаем переключиться
         // на неё вместо повторного скачивания и новой резервной копии.
-        let existing = crate::engine::install::installed_copies(&self.install.root)
-            .into_iter()
+        self.refresh_zapret_copies();
+        let existing = self
+            .pages
+            .update
+            .copies
+            .iter()
             .find(|c| {
                 c.version.eq_ignore_ascii_case(&release.tag)
                     && c.core == release.core()
                     && !c.root.eq_ignore_ascii_case(&self.install.root)
-            });
+            })
+            .cloned();
         if let Some(copy) = existing {
             self.confirm(
                 "Версия уже установлена",

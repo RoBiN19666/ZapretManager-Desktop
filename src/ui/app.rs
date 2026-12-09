@@ -1020,8 +1020,32 @@ impl App {
         self.ops = ZapretOps::new(self.install.clone());
         self.ini.set("Root", &self.install.root);
         let _ = self.ini.save();
+        self.remember_root(&self.install.root.clone());
         self.refresh_state(false);
         log::info(format!("Папка zapret: {}", self.install.root));
+    }
+
+    /// Запомнить папку zapret, чтобы она оставалась в списке копий даже вне
+    /// стандартных мест (например, на другом диске).
+    pub fn remember_root(&mut self, root: &str) {
+        if root.trim().is_empty() {
+            return;
+        }
+        let mut list: Vec<String> = self
+            .ini
+            .get("KnownRoots", "")
+            .split(';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.iter().any(|r| r.eq_ignore_ascii_case(root)) {
+            list.push(root.to_string());
+        }
+        if list.len() > 16 {
+            list.remove(0);
+        }
+        self.ini.set("KnownRoots", &list.join(";"));
+        let _ = self.ini.save();
     }
 
     /// Единый выбор уже установленной папки zapret.
@@ -1764,6 +1788,7 @@ impl App {
                     self.ops = ZapretOps::new(self.install.clone());
                     self.ini.set("Root", &self.install.root);
                     let _ = self.ini.save();
+                    self.remember_root(&self.install.root.clone());
                     // Новая папка zapret создана с нуля: возвращаем на неё
                     // быстрые настройки из manager.ini.
                     let applied = crate::engine::prefs::apply_saved(&self.install, &self.ini);
@@ -1792,6 +1817,7 @@ impl App {
                         self.ops = ZapretOps::new(self.install.clone());
                         self.ini.set("Root", &self.install.root);
                         let _ = self.ini.save();
+                        self.remember_root(&self.install.root.clone());
                         self.update_state = None;
                         self.pages.update.copies_at = None;
                         self.refresh_state(true);
